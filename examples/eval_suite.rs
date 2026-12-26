@@ -66,6 +66,82 @@ fn expand_to_layout(pixels: &[u8], from: PixelLayout, to: PixelLayout) -> Vec<u8
     }
 }
 
+fn max_row_bias_and_jump(orig: &[u8], opt: &[u8], w: usize, h: usize, ch: usize) -> (f64, i32) {
+    if w == 0 || h == 0 || ch == 0 {
+        return (0.0, 0);
+    }
+    let row_bytes = w.checked_mul(ch).expect("row_bytes overflow");
+    let expected = row_bytes.checked_mul(h).expect("buffer len overflow");
+    assert_eq!(orig.len(), expected, "orig length mismatch");
+    assert_eq!(opt.len(), expected, "opt length mismatch");
+    let mut max_row_bias = 0.0f64;
+    let mut max_jump = 0i32;
+    for y in 0..h {
+        let mut row_sum = 0i64;
+        for x in 0..w {
+            for c in 0..ch {
+                let i = y * row_bytes + x * ch + c;
+                let e = opt[i] as i32 - orig[i] as i32;
+                row_sum += e as i64;
+                if x > 0 {
+                    let j = (e - (opt[i - ch] as i32 - orig[i - ch] as i32)).abs();
+                    if j > max_jump {
+                        max_jump = j;
+                    }
+                }
+                if y > 0 {
+                    let j = (e - (opt[i - row_bytes] as i32 - orig[i - row_bytes] as i32)).abs();
+                    if j > max_jump {
+                        max_jump = j;
+                    }
+                }
+            }
+        }
+        let rb = row_sum as f64 / row_bytes as f64;
+        if rb.abs() > max_row_bias.abs() {
+            max_row_bias = rb;
+        }
+    }
+    (max_row_bias, max_jump)
+}
+
+fn make_sky_gradient_1080p() -> (Vec<u8>, u32, u32) {
+    let (w, h) = (1920u32, 1080u32);
+    let mut buf = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        let t = y as f64 / (h - 1) as f64;
+        let r = (28.0 + 185.0 * t.powf(1.35)).round().clamp(0.0, 255.0) as u8;
+        let g = (62.0 + 165.0 * t.powf(1.15)).round().clamp(0.0, 255.0) as u8;
+        let b = (138.0 + 112.0 * t.powf(0.85)).round().clamp(0.0, 255.0) as u8;
+        for _ in 0..w {
+            buf.extend_from_slice(&[r, g, b]);
+        }
+    }
+    (buf, w, h)
+}
+
+fn make_studio_vignette_1080p() -> (Vec<u8>, u32, u32) {
+    let (w, h) = (1920u32, 1080u32);
+    let mut buf = Vec::with_capacity((w * h * 3) as usize);
+    let cx = (w - 1) as f64 * 0.5;
+    let cy = (h - 1) as f64 * 0.5;
+    let max_d = (cx * cx + cy * cy).sqrt();
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f64 - cx;
+            let dy = y as f64 - cy;
+            let d = (dx * dx + dy * dy).sqrt() / max_d;
+            let lum = (210.0 * (1.0 - 0.72 * d * d)).clamp(0.0, 255.0);
+            buf.extend_from_slice(&[
+                (lum * 1.01).round().clamp(0.0, 255.0) as u8,
+                (lum * 0.99).round().clamp(0.0, 255.0) as u8,
+                (lum * 0.96).round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+    (buf, w, h)
+}
+
 fn main() {
     let corpus = common::full_corpus();
     let presets = [
@@ -168,6 +244,45 @@ fn main() {
                     96,
                 );
             }
+        }
+        println!();
+    }
+
+    println!("=== Large Smooth Gradients (1920x1080, skip_if_larger = false) ===");
+    println!(
+        "{:<22} {:<8} {:>9} {:>9} {:>7} {:>7} {:>6} {:>4} {:>7} {:>8} {:>4} {:>7} {:>6}",
+        "Image", "Preset", "OrigB", "OutB", "Saved%", "Time_ms", "PSNR", "MaxE", "Bias", "MaxRowB", "MaxJ", "OkΔE_m", "Zero%"
+    );
+    println!("{}", "-".repeat(118));
+    for (name, (pixels, w, h)) in [
+        ("sky_gradient_1080p", make_sky_gradient_1080p()),
+        ("studio_vignette_1080p", make_studio_vignette_1080p()),
+    ] {
+        let mut base_cfg = OptimizeConfig::from_preset(Preset::Lossless);
+        base_cfg.skip_if_larger = false;
+        let (base_png, _) =
+            velvetpng::optimize_raw_pixels(&pixels, w, h, PixelLayout::Rgb8, &base_cfg)
+                .expect("base lossless");
+        for (pname, preset) in presets {
+            let mut cfg = OptimizeConfig::from_preset(preset);
+            cfg.skip_if_larger = false;
+            let (opt_png, report) = optimize_png_bytes(&base_png, &cfg).expect("optimize");
+            let decoded = decode_png(&opt_png, &OptimizeConfig::default()).expect("decode");
+            let m = compute_metrics(&pixels, &decoded.pixels, w, h, PixelLayout::Rgb8);
+            let (max_rb, max_j) =
+                max_row_bias_and_jump(&pixels, &decoded.pixels, w as usize, h as usize, 3);
+            let saved = (1.0 - (opt_png.len() as f64 / base_png.len() as f64)) * 100.0;
+            let psnr_str = if m.psnr_db.is_infinite() {
+                "inf".to_string()
+            } else {
+                format!("{:.2}", m.psnr_db)
+            };
+            println!(
+                "{:<22} {:<8} {:>9} {:>9} {:>6.1}% {:>7.1} {:>6} {:>4} {:>+7.3} {:>+8.3} {:>4} {:>7.4} {:>5.1}%",
+                name, pname, base_png.len(), opt_png.len(), saved, report.elapsed_ms,
+                psnr_str, m.max_abs_err, m.mean_signed_bias, max_rb, max_j,
+                m.mean_oklab_de, report.zero_residual_pct
+            );
         }
         println!();
     }

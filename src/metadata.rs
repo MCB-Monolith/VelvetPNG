@@ -59,7 +59,7 @@ impl PreservedChunks {
 fn is_color_chunk(chunk_type: &[u8; 4]) -> bool {
     matches!(
         chunk_type,
-        b"sRGB" | b"gAMA" | b"cHRM" | b"iCCP" | b"cICP" | b"mDCv" | b"cLLi"
+        b"sRGB" | b"gAMA" | b"cHRM" | b"iCCP" | b"cICP" | b"mDCV" | b"cLLI" | b"mDCv" | b"cLLi"
     )
 }
 
@@ -78,6 +78,8 @@ fn is_singleton_chunk(chunk_type: &[u8; 4]) -> bool {
             | b"cHRM"
             | b"iCCP"
             | b"cICP"
+            | b"mDCV"
+            | b"cLLI"
             | b"mDCv"
             | b"cLLi"
             | b"pHYs"
@@ -326,14 +328,71 @@ pub fn parse_and_validate_chunks_with_limit(
     Ok(PreservedChunks { chunks, has_trns })
 }
 
+/// Validates framing and resource bounds on caller-supplied [`PreservedChunks`].
+///
+/// Enforces chunk-count (`MAX_METADATA_CHUNKS`), per-chunk RFC 2083 length (`2^31 - 1`),
+/// ASCII-alphabetic chunk types, and cumulative overhead-charged byte limits matching
+/// [`parse_and_validate_chunks_with_limit`].
+///
+/// Callers invoking [`crate::codec::encode_png_from_filtered`] directly **must** also run
+/// [`filter_chunks_for_output`] afterward to strip critical/excluded/unsafe-to-copy chunks,
+/// deduplicate singletons, resolve `iCCP`/`sRGB` precedence, and normalize chunk placement.
+/// Fixed-length payload internals (e.g., `pHYs`, `sRGB`, `iCCP` zlib bodies) are not inspected.
+pub fn validate_preserved_chunks(
+    preserved: &PreservedChunks,
+    max_metadata_bytes: usize,
+) -> Result<(), Error> {
+    if preserved.chunks.len() > MAX_METADATA_CHUNKS {
+        return Err(Error::MemoryLimitExceeded {
+            required: preserved.chunks.len(),
+            limit: MAX_METADATA_CHUNKS,
+        });
+    }
+    let mut retained_bytes: usize = 0;
+    for chunk in &preserved.chunks {
+        if !chunk.chunk_type.iter().all(|b| b.is_ascii_alphabetic()) {
+            return Err(Error::InvalidPng(format!(
+                "invalid non-ASCII chunk type {:?}",
+                chunk.chunk_type
+            )));
+        }
+        if chunk.data.len() > MAX_PNG_CHUNK_LEN as usize {
+            return Err(Error::InvalidPng(format!(
+                "chunk length {} exceeds RFC 2083 maximum 2^31 - 1",
+                chunk.data.len()
+            )));
+        }
+        let chunk_charge = chunk
+            .data
+            .len()
+            .saturating_add(std::mem::size_of::<RawChunk>())
+            .saturating_add(12);
+        let next_retained =
+            retained_bytes
+                .checked_add(chunk_charge)
+                .ok_or(Error::MemoryLimitExceeded {
+                    required: usize::MAX,
+                    limit: max_metadata_bytes,
+                })?;
+        if next_retained > max_metadata_bytes {
+            return Err(Error::MemoryLimitExceeded {
+                required: next_retained,
+                limit: max_metadata_bytes,
+            });
+        }
+        retained_bytes = next_retained;
+    }
+    Ok(())
+}
+
 /// Filters preserved chunks for writing an output PNG with the given layout.
 ///
 /// Returns `(before_idat, after_idat)`.
-/// - Compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCv`, `cLLi`,
-///   with `iCCP`/`cICP`/`mDCv` dropped only if compacting color input to grayscale) are
-///   preserved and placed before `IDAT`.
-/// - Duplicate singleton chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCv`, `cLLi`,
-///   `pHYs`, `oFFs`, `eXIf`, `tIME`) are deduplicated (first occurrence wins).
+/// - Compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`, `cLLI`, plus
+///   legacy early-draft lowercase aliases `mDCv`/`cLLi`; `iCCP`/`cICP`/`mDCV`/`mDCv` are dropped
+///   only when compacting color input to grayscale) are preserved and placed before `IDAT`.
+/// - Duplicate singleton chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`, `cLLI`,
+///   `mDCv`, `cLLi`, `pHYs`, `oFFs`, `eXIf`, `tIME`) are deduplicated (first occurrence wins).
 /// - When `keep_metadata` is `true`, metadata and safe-to-copy ancillary chunks are
 ///   retained in their original placement (with `pHYs`/`oFFs` forced before `IDAT`).
 /// - When `keep_metadata` is `false`, only compatible color chunks are kept.
@@ -364,7 +423,7 @@ pub fn filter_chunks_for_output(
         }
 
         if is_color_chunk(ct) {
-            if (ct == b"iCCP" || ct == b"cICP" || ct == b"mDCv") && drop_rgb_profiles {
+            if matches!(ct, b"iCCP" | b"cICP" | b"mDCV" | b"mDCv") && drop_rgb_profiles {
                 continue;
             }
             if ct == b"sRGB" && has_iccp {

@@ -67,6 +67,31 @@ Notes on table metrics:
 - `solid_color` is bit-exact across all presets; the `7`-byte difference (`331 B` vs `338 B`) comes from fixed `Sub` + `Average` filter-byte selection vs adaptive lossless filter selection.
 - On tiny 1-row inputs such as `edge_64x1`, the default `skip_if_larger = true` returns the original 77-byte PNG unchanged.
 
+### Large Smooth Gradients (1920×1080) & Real Multi-Megapixel Photos
+
+Measured with `skip_if_larger = false` inside `eval_suite` (`Orig (B)` here is VelvetPNG's own `Lossless` output, so `Lossless` `Saved %` is self-relative `0.0%`; `MaxRowB` = worst per-row mean signed error in LSB; `MaxJ` = worst adjacent-pixel error jump in LSB):
+
+| Image | Preset | Orig (B) | Out (B) | Saved % | Time (ms) | PSNR (dB) | MaxE | Bias | MaxRowB | MaxJ | Oklab ΔE | Zero % |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sky_gradient_1080p` | Lossless | 9,339 | 9,339 | 0.0% | 41.5 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% |
+| `sky_gradient_1080p` | Archival | 9,339 | 20,058 | -114.8% | 71.1 | 48.49 | 1 | -0.780 | -0.999 | 2 | 0.0031 | 92.9% |
+| `sky_gradient_1080p` | Balanced | 9,339 | 21,621 | -131.5% | 69.1 | 42.85 | 2 | -1.693 | -1.998 | 3 | 0.0059 | 95.3% |
+| `sky_gradient_1080p` | Compact | 9,339 | 89,418 | -857.5% | 88.9 | 43.19 | 3 | -1.476 | -1.998 | 4 | 0.0055 | 93.8% |
+| `studio_vignette_1080p` | Lossless | 304,696 | 304,696 | 0.0% | 119.2 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 93.6% |
+| `studio_vignette_1080p` | Archival | 304,696 | 279,337 | 8.3% | 138.0 | 49.10 | 1 | -0.549 | -0.885 | 2 | 0.0029 | 95.5% |
+| `studio_vignette_1080p` | Balanced | 304,696 | 232,080 | 23.8% | 125.5 | 43.73 | 2 | -1.138 | -1.826 | 3 | 0.0053 | 96.9% |
+| `studio_vignette_1080p` | Compact | 304,696 | 239,913 | 21.3% | 126.7 | 43.52 | 3 | -1.154 | -1.815 | 4 | 0.0054 | 96.8% |
+
+On pure synthetic 1080p gradients, two distinct mechanisms drive the numbers above:
+- **Rising-slope deadzone stalling (`MaxRowB` `-0.89` to `-2.00` LSB):** PNG `Average` floor rounding `(a + b) >> 1` alone introduces at most `-0.5` LSB per step, not `-2.0` LSB. On monotonically increasing slopes (`sky_gradient_1080p` increases on all three channels; `studio_vignette_1080p` increases toward center), downward rounding interacts with deadzone stalling so output lags down to `-floor(dz)` (`-1` on `Archival`, `-2` on `Balanced`/`Compact`).
+- **`Balanced -> Compact` size inversion & `sky_gradient_1080p` blow-up:** `q_smooth = 4.0` is identical on both `Balanced` and `Compact`; only `dz_smooth` (`2.5 -> 3.1`) and `dither_amp` (`0.65 -> 0.75`, `noise ∈ [-0.375, +0.375]`) increase. On `Balanced`, integer residual `2` stays cleanly inside `2.5` (long zero runs); on `Compact`, residual `3 ± 0.375` straddles `dz_smooth = 3.1`, shattering zero runs into speckled `0`/`+4` transitions (`+1` overshoot residuals). On 1D vertical `sky_gradient_1080p`, `VelvetAvg` also forces `Average` rather than lossless `Sub` (`100.0%` zeros, `9,339 B`), so `skip_if_larger = true` returns the original lossless PNG unchanged in normal usage.
+
+In a separate, non-reproducible local spot-check (fixtures not included in this repository) across four real 1.6 MP RGB PNGs (`1104×1472`), `VelvetAvg` achieved:
+- `Lossless`: `3.5–4.3%` saved (`231–248 ms`, `PSNR inf`, `MaxE 0`).
+- `Archival`: `32.5–34.5%` saved (`217–239 ms`, `PSNR 50.47–50.57 dB`, `MaxE 2`, `Bias -0.018` to `-0.044`, `MaxRowB -0.114` to `-0.199`, `Oklab ΔE 0.0028–0.0031`).
+- `Balanced`: `44.1–46.2%` saved (`185–204 ms`, `PSNR 46.76–46.83 dB`, `MaxE 2`, `Bias -0.133` to `-0.199`, `MaxRowB -0.463` to `-0.547`, `Oklab ΔE 0.0044–0.0048`).
+- `Compact`: `45.7–47.9%` saved (`179–195 ms`, `PSNR 45.16–45.21 dB`, `MaxE 3`, `Bias -0.225` to `-0.296`, `MaxRowB -0.619` to `-0.716`, `Oklab ΔE 0.0050–0.0055`).
+
 ## CLI Usage
 
 ```bash
@@ -113,8 +138,9 @@ Example for embedding inside a desktop image viewer with live progress updates:
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use velvetpng::{
-    OptimizationReport, OptimizeConfig, PixelLayout, Preset, Error,
-    optimize_png_bytes_with_progress, optimize_raw_pixels_with_progress,
+    OptimizationReport, OptimizeConfig, PixelLayout, PreservedChunks, Preset, Error,
+    optimize_png_bytes_with_progress, optimize_raw_pixels_sequential,
+    optimize_raw_pixels_with_metadata_and_progress,
 };
 
 /// Re-optimize an already-encoded PNG buffer (preserves ICC/sRGB/EXIF/tEXt metadata).
@@ -133,35 +159,51 @@ pub fn export_optimized_png_from_bytes(
     })
 }
 
-/// Encode an in-memory RGBA8 canvas directly to an optimized truecolor PNG.
-pub fn export_canvas_rgba8(
+/// Encode an in-memory RGBA8 canvas directly to an optimized truecolor PNG while preserving
+/// validated color profiles (`iCCP`, `cICP`, `mDCV`, `cLLI`, `sRGB`) and metadata chunks.
+pub fn export_canvas_rgba8_with_metadata(
     rgba_pixels: &[u8],
     width: u32,
     height: u32,
     quality: u8,
+    metadata: &PreservedChunks,
 ) -> Result<(Vec<u8>, OptimizationReport), Error> {
     let cfg = OptimizeConfig::with_quality(quality);
-    optimize_raw_pixels_with_progress(
+    optimize_raw_pixels_with_metadata_and_progress(
         rgba_pixels,
         width,
         height,
         PixelLayout::Rgba8,
         &cfg,
+        metadata,
         |_done, _total| {},
     )
+}
+
+/// Single-threaded raw-pixel variant for outer batch parallelism (no nested Rayon fan-out).
+pub fn export_canvas_batch_item(
+    rgb_pixels: &[u8],
+    width: u32,
+    height: u32,
+    preset: Preset,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    let cfg = OptimizeConfig::from_preset(preset);
+    optimize_raw_pixels_sequential(rgb_pixels, width, height, PixelLayout::Rgb8, &cfg)
 }
 ```
 
 ## Security, Metadata & Known Limitations
 
 - **Safety & hardening**: `#![forbid(unsafe_code)]` at both crate roots; strict PNG chunk CRC-32 validation, RFC 2083 31-bit chunk-length bounds (`2^31 - 1`), ancillary + safe-to-copy bit enforcement (RFC 2083 §3.3), contiguous non-empty `IDAT` stream, empty `IEND` + no trailing bytes, APNG (`acTL`) rejection, bounded CLI input reads (`512 MiB`), symlink refusal on atomic writes, independent cumulative retained ancillary metadata cap (`32 MiB`, `DEFAULT_MAX_METADATA_BYTES`) plus `MAX_METADATA_CHUNKS = 16,384` and per-chunk header/struct overhead accounting against zero-length chunk floods, and configurable decode limits (default `16384×16384` max dimensions and `256 MiB` max decoded pixel buffer) against PNG decompression bombs.
-- **Alpha & color management**: `alpha == 0` and `alpha == 255` stay strictly pinned; `Preset::Lossless`, `OptimizeConfig::with_quality(0)`, and CLI `--quality 0` preserve hidden RGB channels under `alpha == 0` by default (lossy presets clear them unless `--keep-hidden-alpha` is set); compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCv`, `cLLi`) are preserved (`iCCP` takes precedence when both `sRGB` and `iCCP` appear), and RGB→Grayscale compaction is skipped when `iCCP`, `cICP`, or `mDCv` is present so custom tone-response or mastering-display curves are never silently dropped. Safe-to-copy ancillary and standard metadata (`tEXt`, `iTXt`, `zTXt`, `eXIf`, `pHYs`, `oFFs`, `tIME`) preserve PNG spec `BeforeIdat` / `AfterIdat` placement when `keep_metadata = true` (with `eXIf`, `mDCv`, `cLLi`, `oFFs`, and standard singletons deduplicated).
+- **Alpha & color management**: `alpha == 0` and `alpha == 255` stay strictly pinned; `Preset::Lossless`, `OptimizeConfig::with_quality(0)`, and CLI `--quality 0` preserve hidden RGB channels under `alpha == 0` by default (lossy presets clear them unless `--keep-hidden-alpha` is set); compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`, `cLLI`, plus legacy early-draft lowercase aliases `mDCv`/`cLLi`) are preserved (`iCCP` takes precedence when both `sRGB` and `iCCP` appear), and RGB→Grayscale compaction is skipped when `iCCP`, `cICP`, `mDCV`, or `mDCv` is present so custom tone-response or mastering-display curves are never silently dropped. Callers passing `Gray8`/`GrayAlpha8` inputs to `optimize_raw_pixels_*_with_metadata` are responsible for not supplying RGB-only `cICP`/`mDCV` chunks or RGB ICC profiles. Safe-to-copy ancillary and standard metadata (`tEXt`, `iTXt`, `zTXt`, `eXIf`, `pHYs`, `oFFs`, `tIME`) preserve PNG spec `BeforeIdat` / `AfterIdat` placement when `keep_metadata = true` (with `eXIf`, `mDCV`, `cLLI`, `mDCv`, `cLLi`, `oFFs`, and standard singletons deduplicated).
 - **Known limitations**:
-  - PNG `Average` integer truncation `(a + b) >> 1` produces a mild negative bias on photographic inputs at wider deadzones (e.g., `-0.05` to `-0.25` LSB on `eval_suite` `Compact`), and monotonic synthetic ramps exhibit deadzone lag whose sign opposes the ramp slope.
+  - Caller-supplied `PreservedChunks` passed to `optimize_raw_pixels_*_with_metadata` are validated with the same chunk-count, ASCII chunk-type, RFC 2083 length, and cumulative overhead-charged byte limits as decoded PNG streams (`metadata::validate_preserved_chunks`); direct callers of `encode_png_from_filtered` must also invoke `metadata::filter_chunks_for_output` to enforce exclusion, deduplication, and placement rules. Fixed-length payload internals (e.g., `pHYs`, `sRGB`, `iCCP` zlib bodies) are not inspected.
+  - `flate2` + `zlib-rs` (levels `1..=9`) prioritizes interactive encoding speed over exhaustive bit-level repacking in pure `Lossless` mode; heavier offline optimizers can still shave extra bytes on strictly lossless streams.
+  - PNG `Average` floor rounding `(a + b) >> 1` combined with deadzone stalling produces a mild negative bias on textured photography at wider deadzones (`-0.02` to `-0.30` LSB on 1.6 MP samples; `MaxRowB` `-0.11` to `-0.72` LSB) and stronger negative row bias down to `-floor(dz)` on monotonically increasing 1080p smooth gradients (`MaxRowB` `-0.89` to `-2.00` LSB).
   - Because `R`, `G`, and `B` are quantized independently, synthetic gradients with opposite slopes across channels can develop small directional chroma offsets.
-  - Hard-threshold deadzone quantization with non-zero minimum step `k >= 1` creates a jump from `0` to `±step` at `|x| = dz`, increasing spatial residual lag at `Compact`–`q100`.
+  - Hard-threshold deadzone quantization with non-zero minimum step `k >= 1` creates a jump from `0` to `±step` at `|x| = dz`; because `q_smooth = 4.0` is shared between `Balanced` and `Compact` while `dz_smooth = 3.1 ± 0.375` straddles integer residual `3`, `Compact` can shatter zero runs and emit larger output than `Balanced` on pure synthetic smooth gradients/vignettes.
   - 16-bit PNGs are explicitly rejected (`Error::UnsupportedBitDepth(16)`).
-  - `VelvetAvg` is a single-pass sequential 2D DPCM loop (holding only one rolling previous row when `keep_recon = false`). Under `parallel`, single-image workloads parallelize `VisualMask` strip computation (`>= 65,536` pixels), while `optimize_png_bytes_sequential` and batch CLI workers run strictly single-threaded within each image (no nested Rayon fan-out).
+  - `VelvetAvg` is a single-pass sequential 2D DPCM loop (holding only one rolling previous row when `keep_recon = false`). Under `parallel`, single-image workloads parallelize `VisualMask` strip computation (`>= 65,536` pixels), while `optimize_png_bytes_sequential`, `optimize_raw_pixels_sequential`, `optimize_raw_pixels_sequential_with_metadata`, and batch CLI workers run strictly single-threaded within each image (no nested Rayon fan-out).
 
 ## License
 

@@ -14,10 +14,54 @@ pub mod report;
 
 pub use config::{OptimizeConfig, PixelLayout, Preset};
 pub use error::Error;
+pub use metadata::{ChunkPlacement, PreservedChunks, RawChunk};
 pub use report::OptimizationReport;
 
 use std::borrow::Cow;
 use std::time::Instant;
+
+fn allow_grayscale_for_chunks(layout: PixelLayout, chunks: Option<&PreservedChunks>) -> bool {
+    layout.is_grayscale()
+        || chunks.is_none_or(|c| {
+            !c.contains(b"iCCP")
+                && !c.contains(b"cICP")
+                && !c.contains(b"mDCV")
+                && !c.contains(b"mDCv")
+        })
+}
+
+fn run_filter_pipeline<F: FnMut(u32, u32)>(
+    compact_pixels: &[u8],
+    width: u32,
+    height: u32,
+    output_layout: PixelLayout,
+    quality: u8,
+    allow_parallel: bool,
+    mut progress: F,
+) -> (Vec<u8>, [u32; 5]) {
+    if quality == 0 {
+        let res = filter::encode_lossless_filtered(compact_pixels, width, height, output_layout);
+        progress(height, height);
+        res
+    } else {
+        let visual_mask = mask::compute_visual_mask_internal(
+            compact_pixels,
+            width,
+            height,
+            output_layout,
+            allow_parallel,
+        );
+        engine::optimize_pixels_lossy_filtered_only(
+            compact_pixels,
+            width,
+            height,
+            output_layout,
+            quality,
+            &visual_mask,
+            &mut progress,
+        )
+    }
+}
 
 pub(crate) fn analyze_filtered_stream(filtered: &[u8], row_bytes: usize, height: usize) -> (usize, f64) {
     let total_payload = row_bytes * height;
@@ -83,10 +127,7 @@ fn optimize_png_bytes_internal<F: FnMut(u32, u32)>(
 
     // Preserve explicit RGB color-space/HDR profiles (`iCCP`/`cICP`/`mDCv`) by disabling ->Gray
     // compaction while still allowing lossless `Rgba8 -> Rgb8` compaction when all pixels are opaque.
-    let allow_grayscale = decoded.layout.is_grayscale()
-        || (!decoded.chunks.contains(b"iCCP")
-            && !decoded.chunks.contains(b"cICP")
-            && !decoded.chunks.contains(b"mDCv"));
+    let allow_grayscale = allow_grayscale_for_chunks(decoded.layout, Some(&decoded.chunks));
     let (compact_cow, output_layout) = codec::compact_layout_cow_opts(
         &decoded.pixels,
         decoded.width,
@@ -112,33 +153,15 @@ fn optimize_png_bytes_internal<F: FnMut(u32, u32)>(
     );
     drop(decoded.chunks);
 
-    let (filtered, filter_counts) = if config.quality == 0 {
-        let res = filter::encode_lossless_filtered(
-            compact_pixels,
-            decoded.width,
-            decoded.height,
-            output_layout,
-        );
-        progress(decoded.height, decoded.height);
-        res
-    } else {
-        let visual_mask = mask::compute_visual_mask_internal(
-            compact_pixels,
-            decoded.width,
-            decoded.height,
-            output_layout,
-            allow_parallel,
-        );
-        engine::optimize_pixels_lossy_filtered_only(
-            compact_pixels,
-            decoded.width,
-            decoded.height,
-            output_layout,
-            config.quality,
-            &visual_mask,
-            &mut progress,
-        )
-    };
+    let (filtered, filter_counts) = run_filter_pipeline(
+        compact_pixels,
+        decoded.width,
+        decoded.height,
+        output_layout,
+        config.quality,
+        allow_parallel,
+        &mut progress,
+    );
     drop(owned_compact);
     drop(decoded.pixels);
 
@@ -190,7 +213,7 @@ pub fn optimize_raw_pixels(
     layout: PixelLayout,
     config: &OptimizeConfig,
 ) -> Result<(Vec<u8>, OptimizationReport), Error> {
-    optimize_raw_pixels_with_progress(pixels, width, height, layout, config, |_, _| {})
+    optimize_raw_pixels_internal(pixels, width, height, layout, config, None, true, |_, _| {})
 }
 
 /// Optimize a raw 8-bit pixel buffer while reporting scanline progress `(done, total)`.
@@ -200,6 +223,107 @@ pub fn optimize_raw_pixels_with_progress<F: FnMut(u32, u32)>(
     height: u32,
     layout: PixelLayout,
     config: &OptimizeConfig,
+    progress: F,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal(pixels, width, height, layout, config, None, true, progress)
+}
+
+/// Optimize a raw 8-bit pixel buffer strictly single-threaded within this image
+/// (symmetric with [`optimize_png_bytes_sequential`] to avoid nested Rayon fan-out during batching).
+pub fn optimize_raw_pixels_sequential(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal(pixels, width, height, layout, config, None, false, |_, _| {})
+}
+
+/// Optimize a raw 8-bit pixel buffer while embedding validated color and ancillary metadata chunks.
+///
+/// Mirrors [`optimize_png_bytes`] metadata semantics:
+/// - Compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`, `cLLI`, plus legacy
+///   early-draft lowercase aliases `mDCv`/`cLLi`) are always preserved (`iCCP` suppresses `sRGB`),
+///   and `->Gray` compaction is disabled whenever `iCCP`, `cICP`, `mDCV`, or `mDCv` is present.
+///   Callers passing `Gray8`/`GrayAlpha8` inputs are responsible for not supplying RGB-only
+///   `cICP`/`mDCV` chunks or RGB ICC profiles.
+/// - Non-color metadata and safe-to-copy ancillary chunks are included when `config.keep_metadata`
+///   is `true`.
+/// - Singletons are deduplicated (first wins), `pHYs`/`oFFs`/color chunks are placed before `IDAT`,
+///   and excluded/critical/unsafe chunks are ignored.
+pub fn optimize_raw_pixels_with_metadata(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    metadata: &PreservedChunks,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal(
+        pixels,
+        width,
+        height,
+        layout,
+        config,
+        Some(metadata),
+        true,
+        |_, _| {},
+    )
+}
+
+/// Optimize a raw 8-bit pixel buffer with metadata embedding and scanline progress `(done, total)`.
+pub fn optimize_raw_pixels_with_metadata_and_progress<F: FnMut(u32, u32)>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    metadata: &PreservedChunks,
+    progress: F,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal(
+        pixels,
+        width,
+        height,
+        layout,
+        config,
+        Some(metadata),
+        true,
+        progress,
+    )
+}
+
+/// Optimize a raw 8-bit pixel buffer with metadata embedding strictly single-threaded within this image.
+pub fn optimize_raw_pixels_sequential_with_metadata(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    metadata: &PreservedChunks,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal(
+        pixels,
+        width,
+        height,
+        layout,
+        config,
+        Some(metadata),
+        false,
+        |_, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_raw_pixels_internal<F: FnMut(u32, u32)>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    metadata_chunks: Option<&PreservedChunks>,
+    allow_parallel: bool,
     mut progress: F,
 ) -> Result<(Vec<u8>, OptimizationReport), Error> {
     let started = Instant::now();
@@ -240,6 +364,10 @@ pub fn optimize_raw_pixels_with_progress<F: FnMut(u32, u32)>(
         });
     }
 
+    if let Some(m) = metadata_chunks {
+        metadata::validate_preserved_chunks(m, metadata::DEFAULT_MAX_METADATA_BYTES)?;
+    }
+
     let mut working: Cow<'_, [u8]> = if config.clear_hidden_alpha && layout.has_alpha() {
         let mut owned = pixels.to_vec();
         codec::clear_hidden_alpha_pixels(&mut owned, layout);
@@ -248,8 +376,9 @@ pub fn optimize_raw_pixels_with_progress<F: FnMut(u32, u32)>(
         Cow::Borrowed(pixels)
     };
 
+    let allow_grayscale = allow_grayscale_for_chunks(layout, metadata_chunks);
     let (compact_cow, output_layout) =
-        codec::compact_layout_cow(&working, width, height, layout)?;
+        codec::compact_layout_cow_opts(&working, width, height, layout, allow_grayscale)?;
     let owned_compact: Option<Vec<u8>> = match compact_cow {
         Cow::Owned(v) => {
             working = Cow::Borrowed(&[]);
@@ -259,30 +388,26 @@ pub fn optimize_raw_pixels_with_progress<F: FnMut(u32, u32)>(
     };
     let compact_pixels: &[u8] = owned_compact.as_deref().unwrap_or(&working);
 
-    let (filtered, filter_counts) = if config.quality == 0 {
-        let res = filter::encode_lossless_filtered(compact_pixels, width, height, output_layout);
-        progress(height, height);
-        res
-    } else {
-        let visual_mask = mask::compute_visual_mask_internal(
-            compact_pixels,
-            width,
-            height,
-            output_layout,
-            true,
-        );
-        engine::optimize_pixels_lossy_filtered_only(
-            compact_pixels,
-            width,
-            height,
-            output_layout,
-            config.quality,
-            &visual_mask,
-            &mut progress,
-        )
-    };
+    let (filtered, filter_counts) = run_filter_pipeline(
+        compact_pixels,
+        width,
+        height,
+        output_layout,
+        config.quality,
+        allow_parallel,
+        &mut progress,
+    );
     drop(owned_compact);
     drop(working);
+
+    // Filter/clone metadata only after releasing working buffers and finishing VisualMask/DPCM
+    // so large ancillary payloads are not duplicated during peak memory allocation.
+    let (before_idat, after_idat) = match metadata_chunks {
+        Some(m) => {
+            metadata::filter_chunks_for_output(m, layout, output_layout, config.keep_metadata)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
 
     let row_bytes = width as usize * output_layout.channels();
     let (unique_filtered_symbols, zero_residual_pct) =
@@ -293,8 +418,8 @@ pub fn optimize_raw_pixels_with_progress<F: FnMut(u32, u32)>(
         height,
         output_layout,
         &filtered,
-        &[],
-        &[],
+        &before_idat,
+        &after_idat,
         config.compression_level,
     )?;
 

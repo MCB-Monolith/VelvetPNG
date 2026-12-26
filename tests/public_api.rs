@@ -1,8 +1,13 @@
 use std::io::Cursor;
-use velvetpng::metadata::parse_and_validate_chunks;
+use velvetpng::metadata::{
+    ChunkPlacement, MAX_METADATA_CHUNKS, PreservedChunks, RawChunk, parse_and_validate_chunks,
+    validate_preserved_chunks,
+};
 use velvetpng::{
     Error, OptimizationReport, OptimizeConfig, PixelLayout, Preset, optimize_png_bytes,
-    optimize_png_bytes_with_progress, optimize_raw_pixels, optimize_raw_pixels_with_progress,
+    optimize_png_bytes_with_progress, optimize_raw_pixels, optimize_raw_pixels_sequential,
+    optimize_raw_pixels_sequential_with_metadata, optimize_raw_pixels_with_metadata,
+    optimize_raw_pixels_with_metadata_and_progress, optimize_raw_pixels_with_progress,
 };
 
 fn encode_test_png(width: u32, height: u32, color_type: png::ColorType, pixels: &[u8]) -> Vec<u8> {
@@ -279,4 +284,344 @@ fn optimize_raw_pixels_compacts_and_validates() {
     bad_cfg.quality = 101;
     let err = optimize_raw_pixels(&rgba, w, h, PixelLayout::Rgba8, &bad_cfg).unwrap_err();
     assert!(matches!(err, Error::InvalidConfig(_)));
+}
+
+#[test]
+fn optimize_raw_pixels_with_metadata_preserves_color_profiles_and_respects_keep_flag() {
+    let w = 8u32;
+    let h = 8u32;
+    // All-gray opaque RGBA: must compact Rgba8 -> Rgb8 but NOT -> Gray8 when iCCP is present.
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let g = ((x + y) * 12) as u8;
+            rgba.extend_from_slice(&[g, g, g, 255]);
+        }
+    }
+
+    let iccp_data = b"DisplayP3\0\0\x78\x9c\x03\x00\x00\x00\x00\x01".to_vec();
+    let metadata = PreservedChunks {
+        chunks: vec![
+            RawChunk {
+                chunk_type: *b"sRGB",
+                data: vec![0],
+                placement: ChunkPlacement::BeforeIdat,
+            },
+            RawChunk {
+                chunk_type: *b"iCCP",
+                data: iccp_data.clone(),
+                placement: ChunkPlacement::AfterIdat, // must normalize to BeforeIdat
+            },
+            RawChunk {
+                chunk_type: *b"cICP",
+                data: vec![9, 16, 0, 1],
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"mDCV",
+                data: vec![0; 24],
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"mDCV",
+                data: vec![1; 24],
+                placement: ChunkPlacement::AfterIdat, // singleton dedup: first wins
+            },
+            RawChunk {
+                chunk_type: *b"cLLI",
+                data: vec![0; 8],
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"cLLI",
+                data: vec![1; 8],
+                placement: ChunkPlacement::AfterIdat, // singleton dedup: first wins
+            },
+            RawChunk {
+                chunk_type: *b"pHYs",
+                data: vec![0, 0, 11, 19, 0, 0, 11, 19, 1],
+                placement: ChunkPlacement::AfterIdat, // must normalize to BeforeIdat
+            },
+            RawChunk {
+                chunk_type: *b"pHYs",
+                data: vec![9; 9],
+                placement: ChunkPlacement::AfterIdat, // singleton dedup: first wins
+            },
+            RawChunk {
+                chunk_type: *b"oFFs",
+                data: vec![0, 0, 0, 1, 0, 0, 0, 2, 0],
+                placement: ChunkPlacement::AfterIdat, // must normalize to BeforeIdat
+            },
+            RawChunk {
+                chunk_type: *b"oFFs",
+                data: vec![9; 9],
+                placement: ChunkPlacement::AfterIdat, // singleton dedup: first wins
+            },
+            RawChunk {
+                chunk_type: *b"eXIf",
+                data: b"Exif\0\0first".to_vec(),
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"eXIf",
+                data: b"Exif\0\0dup".to_vec(),
+                placement: ChunkPlacement::AfterIdat, // singleton dedup: first wins
+            },
+            RawChunk {
+                chunk_type: *b"tEXt",
+                data: b"Software\0VelvetTest".to_vec(),
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"tEXt",
+                data: b"Author\0Second".to_vec(),
+                placement: ChunkPlacement::AfterIdat, // non-singleton: both survive
+            },
+            // Critical/excluded/APNG/unsafe chunks must be excluded even when supplied manually.
+            RawChunk {
+                chunk_type: *b"IHDR",
+                data: vec![0; 13],
+                placement: ChunkPlacement::BeforeIdat,
+            },
+            RawChunk {
+                chunk_type: *b"IDAT",
+                data: vec![0; 4],
+                placement: ChunkPlacement::BeforeIdat,
+            },
+            RawChunk {
+                chunk_type: *b"IEND",
+                data: vec![],
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"acTL",
+                data: vec![0, 0, 0, 2, 0, 0, 0, 0],
+                placement: ChunkPlacement::BeforeIdat,
+            },
+            RawChunk {
+                chunk_type: *b"tRNS",
+                data: vec![0, 0, 0, 0, 0, 0],
+                placement: ChunkPlacement::BeforeIdat,
+            },
+            RawChunk {
+                chunk_type: *b"Foob",
+                data: b"unsafe".to_vec(),
+                placement: ChunkPlacement::BeforeIdat,
+            },
+        ],
+        has_trns: false,
+    };
+
+    let mut cfg_keep = OptimizeConfig::from_preset(Preset::Balanced);
+    cfg_keep.keep_metadata = true;
+    let mut progress_calls = Vec::new();
+    let (out_keep, rep_keep) = optimize_raw_pixels_with_metadata_and_progress(
+        &rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        &cfg_keep,
+        &metadata,
+        |done, total| progress_calls.push((done, total)),
+    )
+    .expect("raw with metadata keep");
+
+    assert_eq!(progress_calls.last().copied(), Some((h, h)));
+    assert_eq!(rep_keep.input_layout, PixelLayout::Rgba8);
+    assert_eq!(rep_keep.output_layout, PixelLayout::Rgb8);
+
+    // Output must decode cleanly via standard PNG decoder.
+    let (dw, dh, dct, _) = decode_png_pixels(&out_keep);
+    assert_eq!((dw, dh, dct), (w, h, png::ColorType::Rgb));
+
+    let parsed = parse_and_validate_chunks(&out_keep).expect("valid output png");
+    let iccp = parsed.chunks.iter().find(|c| &c.chunk_type == b"iCCP").expect("iCCP");
+    assert_eq!(iccp.data, iccp_data);
+    assert_eq!(iccp.placement, ChunkPlacement::BeforeIdat);
+    assert!(!parsed.contains(b"sRGB"), "iCCP must suppress sRGB");
+    assert_eq!(
+        parsed.chunks.iter().find(|c| &c.chunk_type == b"cICP").unwrap().placement,
+        ChunkPlacement::BeforeIdat
+    );
+    let mdcvs: Vec<_> = parsed.chunks.iter().filter(|c| &c.chunk_type == b"mDCV").collect();
+    assert_eq!(mdcvs.len(), 1);
+    assert_eq!(mdcvs[0].data, vec![0; 24]);
+    assert_eq!(mdcvs[0].placement, ChunkPlacement::BeforeIdat);
+    let cllis: Vec<_> = parsed.chunks.iter().filter(|c| &c.chunk_type == b"cLLI").collect();
+    assert_eq!(cllis.len(), 1);
+    assert_eq!(cllis[0].data, vec![0; 8]);
+    assert_eq!(cllis[0].placement, ChunkPlacement::BeforeIdat);
+    let physs: Vec<_> = parsed.chunks.iter().filter(|c| &c.chunk_type == b"pHYs").collect();
+    assert_eq!(physs.len(), 1);
+    assert_eq!(physs[0].data, vec![0, 0, 11, 19, 0, 0, 11, 19, 1]);
+    assert_eq!(physs[0].placement, ChunkPlacement::BeforeIdat);
+    let offss: Vec<_> = parsed.chunks.iter().filter(|c| &c.chunk_type == b"oFFs").collect();
+    assert_eq!(offss.len(), 1);
+    assert_eq!(offss[0].data, vec![0, 0, 0, 1, 0, 0, 0, 2, 0]);
+    assert_eq!(offss[0].placement, ChunkPlacement::BeforeIdat);
+    let exifs: Vec<_> = parsed.chunks.iter().filter(|c| &c.chunk_type == b"eXIf").collect();
+    assert_eq!(exifs.len(), 1);
+    assert_eq!(exifs[0].data, b"Exif\0\0first");
+    assert_eq!(exifs[0].placement, ChunkPlacement::AfterIdat);
+    let texts: Vec<_> = parsed.chunks.iter().filter(|c| &c.chunk_type == b"tEXt").collect();
+    assert_eq!(texts.len(), 2);
+    assert!(texts.iter().all(|c| c.placement == ChunkPlacement::AfterIdat));
+    assert!(!parsed.contains(b"acTL"));
+    assert!(!parsed.contains(b"tRNS"));
+    assert!(!parsed.contains(b"Foob"));
+
+    // keep_metadata = false must still preserve color chunks and block ->Gray8, while stripping tEXt/eXIf/pHYs/oFFs.
+    let mut cfg_strip = OptimizeConfig::from_preset(Preset::Lossless);
+    cfg_strip.keep_metadata = false;
+    let (out_strip, rep_strip) =
+        optimize_raw_pixels_with_metadata(&rgba, w, h, PixelLayout::Rgba8, &cfg_strip, &metadata)
+            .expect("raw with metadata strip");
+    assert_eq!(rep_strip.output_layout, PixelLayout::Rgb8);
+    let (sdw, sdh, sct, _) = decode_png_pixels(&out_strip);
+    assert_eq!((sdw, sdh, sct), (w, h, png::ColorType::Rgb));
+    let parsed_strip = parse_and_validate_chunks(&out_strip).expect("valid stripped png");
+    assert!(parsed_strip.contains(b"iCCP"));
+    assert!(parsed_strip.contains(b"cICP"));
+    assert!(parsed_strip.contains(b"mDCV"));
+    assert!(parsed_strip.contains(b"cLLI"));
+    assert!(!parsed_strip.contains(b"sRGB"));
+    assert!(!parsed_strip.contains(b"tEXt"));
+    assert!(!parsed_strip.contains(b"eXIf"));
+    assert!(!parsed_strip.contains(b"pHYs"));
+    assert!(!parsed_strip.contains(b"oFFs"));
+
+    // Sequential raw APIs match default raw APIs byte-for-byte.
+    let (seq_plain, _) =
+        optimize_raw_pixels_sequential(&rgba, w, h, PixelLayout::Rgba8, &cfg_keep).unwrap();
+    let (def_plain, _) =
+        optimize_raw_pixels(&rgba, w, h, PixelLayout::Rgba8, &cfg_keep).unwrap();
+    assert_eq!(seq_plain, def_plain);
+    let (seq_meta, _) = optimize_raw_pixels_sequential_with_metadata(
+        &rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        &cfg_keep,
+        &metadata,
+    )
+    .unwrap();
+    assert_eq!(seq_meta, out_keep);
+}
+
+#[test]
+fn optimize_raw_pixels_with_metadata_validates_caller_chunks() {
+    let px = vec![42u8; 4 * 4 * 3];
+    let cfg = OptimizeConfig::from_preset(Preset::Lossless);
+
+    // Non-ASCII chunk type must be rejected.
+    let bad_type = PreservedChunks {
+        chunks: vec![RawChunk {
+            chunk_type: *b"t1Xt",
+            data: vec![],
+            placement: ChunkPlacement::AfterIdat,
+        }],
+        has_trns: false,
+    };
+    assert!(matches!(
+        optimize_raw_pixels_with_metadata(&px, 4, 4, PixelLayout::Rgb8, &cfg, &bad_type),
+        Err(Error::InvalidPng(_))
+    ));
+
+    // Chunk count exactly at MAX_METADATA_CHUNKS must pass; +1 must fail.
+    let at_limit = PreservedChunks {
+        chunks: (0..MAX_METADATA_CHUNKS)
+            .map(|_| RawChunk {
+                chunk_type: *b"tEXt",
+                data: vec![],
+                placement: ChunkPlacement::AfterIdat,
+            })
+            .collect(),
+        has_trns: false,
+    };
+    assert!(validate_preserved_chunks(&at_limit, MAX_METADATA_CHUNKS * 1024).is_ok());
+
+    let flood = PreservedChunks {
+        chunks: (0..=MAX_METADATA_CHUNKS)
+            .map(|_| RawChunk {
+                chunk_type: *b"tEXt",
+                data: vec![],
+                placement: ChunkPlacement::AfterIdat,
+            })
+            .collect(),
+        has_trns: false,
+    };
+    assert!(matches!(
+        optimize_raw_pixels_with_metadata(&px, 4, 4, PixelLayout::Rgb8, &cfg, &flood),
+        Err(Error::MemoryLimitExceeded { .. })
+    ));
+
+    // Cumulative overhead-charged byte cap rejects multiple small chunks without allocating 32 MiB.
+    let overhead = std::mem::size_of::<RawChunk>() + 12;
+    let two_tiny = PreservedChunks {
+        chunks: vec![
+            RawChunk {
+                chunk_type: *b"tEXt",
+                data: vec![b'a'; 8],
+                placement: ChunkPlacement::AfterIdat,
+            },
+            RawChunk {
+                chunk_type: *b"tEXt",
+                data: vec![b'b'; 8],
+                placement: ChunkPlacement::AfterIdat,
+            },
+        ],
+        has_trns: false,
+    };
+    // Raw payload sum is 16 bytes, but charged total is 2 * (8 + overhead).
+    assert!(validate_preserved_chunks(&two_tiny, 2 * (8 + overhead) - 1).is_err());
+    assert!(validate_preserved_chunks(&two_tiny, 2 * (8 + overhead)).is_ok());
+}
+
+#[test]
+fn raw_pixels_individual_color_chunks_grayscale_guard() {
+    let gray_rgb: Vec<u8> = [128u8; 4 * 4 * 3].to_vec();
+    let cfg = OptimizeConfig::from_preset(Preset::Lossless);
+
+    // Each of iCCP, cICP, mDCV, and legacy mDCv individually blocks ->Gray8 compaction.
+    for (tag, data) in [
+        (*b"iCCP", b"P3\0\0\x78\x9c\x03\x00\x00\x00\x00\x01".to_vec()),
+        (*b"cICP", vec![9, 16, 0, 1]),
+        (*b"mDCV", vec![0; 24]),
+        (*b"mDCv", vec![0; 24]),
+    ] {
+        let meta = PreservedChunks {
+            chunks: vec![RawChunk {
+                chunk_type: tag,
+                data,
+                placement: ChunkPlacement::BeforeIdat,
+            }],
+            has_trns: false,
+        };
+        let (out, rep) =
+            optimize_raw_pixels_with_metadata(&gray_rgb, 4, 4, PixelLayout::Rgb8, &cfg, &meta)
+                .unwrap();
+        assert_eq!(rep.output_layout, PixelLayout::Rgb8, "{tag:?} must block ->Gray8");
+        assert!(parse_and_validate_chunks(&out).unwrap().contains(&tag));
+    }
+
+    // sRGB, cLLI, and legacy cLLi alone allow ->Gray8 compaction and survive.
+    for (tag, data) in [
+        (*b"sRGB", vec![0]),
+        (*b"cLLI", vec![0; 8]),
+        (*b"cLLi", vec![0; 8]),
+    ] {
+        let meta = PreservedChunks {
+            chunks: vec![RawChunk {
+                chunk_type: tag,
+                data,
+                placement: ChunkPlacement::BeforeIdat,
+            }],
+            has_trns: false,
+        };
+        let (out, rep) =
+            optimize_raw_pixels_with_metadata(&gray_rgb, 4, 4, PixelLayout::Rgb8, &cfg, &meta)
+                .unwrap();
+        assert_eq!(rep.output_layout, PixelLayout::Gray8, "{tag:?} alone should allow ->Gray8");
+        assert!(parse_and_validate_chunks(&out).unwrap().contains(&tag));
+    }
 }
