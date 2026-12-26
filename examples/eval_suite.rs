@@ -105,6 +105,28 @@ fn max_row_bias_and_jump(orig: &[u8], opt: &[u8], w: usize, h: usize, ch: usize)
     (max_row_bias, max_jump)
 }
 
+fn estimate_subpixel_shift(orig: &[u8], opt: &[u8], w: usize, h: usize, bpp: usize) -> (f64, f64) {
+    let rb = w * bpp;
+    let (mut nx, mut dx_den, mut ny, mut dy_den) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for y in 1..h.saturating_sub(1) {
+        for x in 1..w.saturating_sub(1) {
+            for c in 0..bpp {
+                let i = y * rb + x * bpp + c;
+                let e = opt[i] as f64 - orig[i] as f64;
+                let gx = 0.5 * (orig[i + bpp] as f64 - orig[i - bpp] as f64);
+                let gy = 0.5 * (orig[i + rb] as f64 - orig[i - rb] as f64);
+                nx += e * gx;
+                dx_den += gx * gx;
+                ny += e * gy;
+                dy_den += gy * gy;
+            }
+        }
+    }
+    let sx = if dx_den > 0.0 { -nx / dx_den } else { 0.0 };
+    let sy = if dy_den > 0.0 { -ny / dy_den } else { 0.0 };
+    (sx, sy)
+}
+
 fn make_sky_gradient_1080p() -> (Vec<u8>, u32, u32) {
     let (w, h) = (1920u32, 1080u32);
     let mut buf = Vec::with_capacity((w * h * 3) as usize);
@@ -250,10 +272,10 @@ fn main() {
 
     println!("=== Large Smooth Gradients (1920x1080, skip_if_larger = false) ===");
     println!(
-        "{:<22} {:<8} {:>9} {:>9} {:>7} {:>7} {:>6} {:>4} {:>7} {:>8} {:>4} {:>7} {:>6}",
-        "Image", "Preset", "OrigB", "OutB", "Saved%", "Time_ms", "PSNR", "MaxE", "Bias", "MaxRowB", "MaxJ", "OkΔE_m", "Zero%"
+        "{:<22} {:<8} {:>9} {:>9} {:>7} {:>7} {:>6} {:>4} {:>7} {:>8} {:>4} {:>7} {:>6} {:>17}",
+        "Image", "Preset", "OrigB", "OutB", "Saved%", "Time_ms", "PSNR", "MaxE", "Bias", "MaxRowB", "MaxJ", "OkΔE_m", "Zero%", "Shift(dx,dy)px"
     );
-    println!("{}", "-".repeat(118));
+    println!("{}", "-".repeat(136));
     for (name, (pixels, w, h)) in [
         ("sky_gradient_1080p", make_sky_gradient_1080p()),
         ("studio_vignette_1080p", make_studio_vignette_1080p()),
@@ -271,6 +293,8 @@ fn main() {
             let m = compute_metrics(&pixels, &decoded.pixels, w, h, PixelLayout::Rgb8);
             let (max_rb, max_j) =
                 max_row_bias_and_jump(&pixels, &decoded.pixels, w as usize, h as usize, 3);
+            let (sx, sy) =
+                estimate_subpixel_shift(&pixels, &decoded.pixels, w as usize, h as usize, 3);
             let saved = (1.0 - (opt_png.len() as f64 / base_png.len() as f64)) * 100.0;
             let psnr_str = if m.psnr_db.is_infinite() {
                 "inf".to_string()
@@ -278,10 +302,10 @@ fn main() {
                 format!("{:.2}", m.psnr_db)
             };
             println!(
-                "{:<22} {:<8} {:>9} {:>9} {:>6.1}% {:>7.1} {:>6} {:>4} {:>+7.3} {:>+8.3} {:>4} {:>7.4} {:>5.1}%",
+                "{:<22} {:<8} {:>9} {:>9} {:>6.1}% {:>7.1} {:>6} {:>4} {:>+7.3} {:>+8.3} {:>4} {:>7.4} {:>5.1}% ({:>+6.3},{:>+6.3})",
                 name, pname, base_png.len(), opt_png.len(), saved, report.elapsed_ms,
                 psnr_str, m.max_abs_err, m.mean_signed_bias, max_rb, max_j,
-                m.mean_oklab_de, report.zero_residual_pct
+                m.mean_oklab_de, report.zero_residual_pct, sx, sy
             );
         }
         println!();

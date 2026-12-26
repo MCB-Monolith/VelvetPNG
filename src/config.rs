@@ -9,7 +9,7 @@ pub enum Preset {
     Archival,
     /// Balanced perceptual quality and size (quality 50).
     Balanced,
-    /// Smaller output with gentle softness (quality 80).
+    /// Higher compression via wider deadzone, IGN micro-grain, and 2D leaky feedback (quality 80).
     Compact,
 }
 

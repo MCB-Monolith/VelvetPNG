@@ -1,16 +1,22 @@
 //! Isotropic Mask-Adaptive `Average`-DPCM (`VelvetAvg`).
 //!
-//! - Uses PNG `Average` (`(left + up) >> 1`) on every scanline `y >= 1` (`Sub` on row `0`,
-//!   column `x == 0` pinned lossless so flat fills remain bit-exact). Equal `0.5` horizontal
-//!   and `0.5` vertical error damping avoids directional column-locking streaks.
+//! - Uses PNG `Average` (`(left + up) >> 1`) on every non-bypassed scanline `y >= 1` (`Sub` on
+//!   row `0`, column `x == 0` pinned lossless so flat fills remain bit-exact). Equal `0.5`
+//!   horizontal and `0.5` vertical error damping avoids directional column-locking streaks.
+//! - Applies lossless per-row bypass on `y >= 1` when `orig_row == prev_row` (`Up`, all zeros)
+//!   or when `orig_row` is horizontally constant (`Paeth` with column-0 delta + zeros when
+//!   `prev_row` is also horizontally constant, otherwise `Sub` with column-0 raw pixel + zeros),
+//!   preventing 1D vertical gradients, letterbox bars, and flat UI bands from inflating under `Average`.
 //! - Falls back directly to lossless adaptive filtering when `width == 1` (since every pixel
 //!   has `x == 0`, `Average` with virtual `a = 0` would inflate residuals without changing pixels).
 //! - Modulates quantization step `q` and deadzone `dz` continuously from [`VisualMask`], keeping
 //!   edges, eyelashes, hair strands, pores, specular catchlights, and alpha boundaries crisp.
 //! - Applies monotonic monochrome Interleaved Gradient Noise (IGN) threshold modulation in smooth
 //!   regions to dissolve faint deadzone contour rings into fine neutral grain.
-//! - Uses strictly symmetric zero-centered deadzone quantization (`|o - pred + noise| <= dz -> 0`)
-//!   with no global bias offset, so `Sub` row `0` and all slopes stay symmetric.
+//! - Uses symmetric zero-centered deadzone quantization (`|o - pred + noise + sd_gain * e_prev| <= dz -> 0`)
+//!   with monotonic 2D isotropic leaky error feedback (`0.5 * (acc_left + acc_up)` on `y >= 1`,
+//!   1D `acc_left` on `y == 0`) active for `q >= 26` (`sd_gain > 0.0`), paired with a strict
+//!   `max_e_clamp` inside the feedback path to counter rising-slope deadzone lag and shift.
 //! - Pins `alpha == 0`, `alpha == 255`, RGB under `alpha == 0`, and opaque RGB pixels directly
 //!   adjacent (`left` or `up`) to `alpha == 0` so transparent cutout borders never quantize
 //!   against zeroed or hidden neighbor RGB values.
@@ -33,6 +39,12 @@ pub struct VelvetAvgParams {
     pub dz_edge: f32,
     /// Monochrome IGN dither amplitude (in LSB) scaled by the smooth mask factor.
     pub dither_amp: f32,
+    /// 2D isotropic leaky error-feedback gain (`0.0` disables feedback allocation/state).
+    pub sd_gain: f32,
+    /// Saturation bound for the rolling leaky error accumulator (in LSB).
+    pub sd_cap: f32,
+    /// Hard upper bound on absolute per-channel reconstruction error (rounded to integer LSB).
+    pub max_err: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -43,7 +55,12 @@ struct Knot {
     dz_smooth: f32,
     dz_edge: f32,
     dither_amp: f32,
+    sd_gain: f32,
+    sd_cap: f32,
+    max_err: f32,
 }
+
+const SD_DECAY: f32 = 0.75;
 
 const KNOTS: [Knot; 5] = [
     Knot {
@@ -53,8 +70,11 @@ const KNOTS: [Knot; 5] = [
         dz_smooth: 0.5,
         dz_edge: 0.0,
         dither_amp: 0.25,
+        sd_gain: 0.0,
+        sd_cap: 0.0,
+        max_err: 2.0,
     },
-    // Archival (q = 25)
+    // Archival (q = 25): near-transparent, feedback disabled to preserve flat-vignette savings.
     Knot {
         q: 25.0,
         q_smooth: 3.0,
@@ -62,8 +82,12 @@ const KNOTS: [Knot; 5] = [
         dz_smooth: 1.5,
         dz_edge: 0.0,
         dither_amp: 0.50,
+        sd_gain: 0.0,
+        sd_cap: 0.0,
+        max_err: 2.0,
     },
-    // Balanced (q = 50)
+    // Balanced (q = 50): sub-unity-gain 2D feedback (loop DC gain 0.80) counters deadzone shift
+    // without overshooting `max_e_clamp` as aggressively as `sd_gain = 0.30`.
     Knot {
         q: 50.0,
         q_smooth: 4.0,
@@ -71,24 +95,33 @@ const KNOTS: [Knot; 5] = [
         dz_smooth: 2.5,
         dz_edge: 0.5,
         dither_amp: 0.65,
+        sd_gain: 0.20,
+        sd_cap: 3.0,
+        max_err: 2.0,
     },
-    // Compact (q = 80)
+    // Compact (q = 80): distinct step above Balanced (`q_smooth = 5.0`), clear of integer-3 resonance.
     Knot {
         q: 80.0,
-        q_smooth: 4.0,
+        q_smooth: 5.0,
         q_edge: 2.0,
-        dz_smooth: 3.1,
+        dz_smooth: 3.5,
         dz_edge: 1.0,
-        dither_amp: 0.75,
+        dither_amp: 0.70,
+        sd_gain: 0.25,
+        sd_cap: 4.0,
+        max_err: 3.0,
     },
-    // Maximum (q = 100)
+    // Maximum (q = 100): clear of integer-4 resonance (`4.5 ± 0.375`).
     Knot {
         q: 100.0,
         q_smooth: 6.0,
         q_edge: 4.0,
-        dz_smooth: 3.8,
+        dz_smooth: 4.5,
         dz_edge: 2.0,
-        dither_amp: 0.85,
+        dither_amp: 0.75,
+        sd_gain: 0.25,
+        sd_cap: 5.0,
+        max_err: 4.0,
     },
 ];
 
@@ -117,6 +150,9 @@ impl VelvetAvgParams {
             dz_smooth: lerp(lo.dz_smooth, hi.dz_smooth),
             dz_edge: lerp(lo.dz_edge, hi.dz_edge),
             dither_amp: lerp(lo.dither_amp, hi.dither_amp),
+            sd_gain: lerp(lo.sd_gain, hi.sd_gain),
+            sd_cap: lerp(lo.sd_cap, hi.sd_cap),
+            max_err: lerp(lo.max_err, hi.max_err),
         }
     }
 }
@@ -229,6 +265,11 @@ pub(crate) fn optimize_internal(
     }
 
     let params = VelvetAvgParams::from_quality(quality);
+    let use_sd = params.sd_gain > 0.0 && params.sd_cap > 0.0;
+    // Use `ceil()` (with small float tolerance) so integer clamp thresholds align cleanly with
+    // preset knots (`Archival`/`Balanced` <= 2, `Compact` <= 3, `Max` <= 4). Note this produces
+    // 1-LSB clamp steps at `q = 50 -> 51` (`2 -> 3`) and `q = 80 -> 81` (`3 -> 4`).
+    let max_e_clamp = (params.max_err - 1e-4).ceil().max(1.0) as i32;
     let has_alpha = layout.has_alpha();
     let alpha_ch = bpp - 1;
 
@@ -242,6 +283,8 @@ pub(crate) fn optimize_internal(
     };
     let mut prev_row_buf = vec![0u8; row_bytes];
     let mut curr_row_buf = vec![0u8; row_bytes];
+    let mut acc_prev = if use_sd { vec![0.0f32; row_bytes] } else { Vec::new() };
+    let mut acc_curr = if use_sd { vec![0.0f32; row_bytes] } else { Vec::new() };
     let filtered_cap = row_bytes
         .checked_add(1)
         .and_then(|s| s.checked_mul(h))
@@ -250,6 +293,65 @@ pub(crate) fn optimize_internal(
     let mut filter_counts = [0u32; 5];
 
     for y in 0..h {
+        let orig_row = &pixels[y * row_bytes..(y + 1) * row_bytes];
+        let prev_row: &[u8] = if keep_recon && y > 0 {
+            &recon[(y - 1) * row_bytes..y * row_bytes]
+        } else {
+            &prev_row_buf
+        };
+
+        // Lossless 1D row bypass: prevents vertical gradients, letterbox bars, and repeated
+        // scanlines from bloating or stalling under `Average` + dithering.
+        if y > 0 {
+            if orig_row == prev_row {
+                filtered.push(PngFilter::Up as u8);
+                filter_counts[PngFilter::Up.as_usize()] += 1;
+                filtered.resize(filtered.len() + row_bytes, 0);
+                if use_sd {
+                    acc_curr.fill(0.0);
+                    std::mem::swap(&mut acc_prev, &mut acc_curr);
+                }
+                if keep_recon {
+                    recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(orig_row);
+                }
+                progress((y + 1) as u32, height);
+                continue;
+            }
+            if orig_row[bpp..] == orig_row[..row_bytes - bpp] {
+                if prev_row[bpp..] == prev_row[..row_bytes - bpp] {
+                    // Both rows are horizontally constant: `Paeth(0, prev, 0) == prev` at `x == 0`
+                    // emits the small vertical delta, and `Paeth(curr, prev, prev) == curr` emits
+                    // exact zeros for every `x >= 1`.
+                    filtered.push(PngFilter::Paeth as u8);
+                    filter_counts[PngFilter::Paeth.as_usize()] += 1;
+                    for ch in 0..bpp {
+                        filtered.push(orig_row[ch].wrapping_sub(prev_row[ch]));
+                    }
+                    filtered.resize(filtered.len() + (row_bytes - bpp), 0);
+                } else {
+                    // Current row is horizontally constant, but `prev_row` varies horizontally:
+                    // `Paeth` would predict varying `prev_row[x]`, so fall back to `Sub` which
+                    // depends only on `left` and stays bit-exact.
+                    filtered.push(PngFilter::Sub as u8);
+                    filter_counts[PngFilter::Sub.as_usize()] += 1;
+                    filtered.extend_from_slice(&orig_row[..bpp]);
+                    filtered.resize(filtered.len() + (row_bytes - bpp), 0);
+                }
+                if use_sd {
+                    acc_curr.fill(0.0);
+                    std::mem::swap(&mut acc_prev, &mut acc_curr);
+                }
+                if keep_recon {
+                    recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(orig_row);
+                } else {
+                    curr_row_buf.copy_from_slice(orig_row);
+                    std::mem::swap(&mut prev_row_buf, &mut curr_row_buf);
+                }
+                progress((y + 1) as u32, height);
+                continue;
+            }
+        }
+
         let filter = if y == 0 {
             PngFilter::Sub
         } else {
@@ -258,16 +360,10 @@ pub(crate) fn optimize_internal(
         filtered.push(filter as u8);
         filter_counts[filter.as_usize()] += 1;
 
-        let orig_row = &pixels[y * row_bytes..(y + 1) * row_bytes];
         let orig_prev = if y > 0 {
             Some(&pixels[(y - 1) * row_bytes..y * row_bytes])
         } else {
             None
-        };
-        let prev_row: &[u8] = if keep_recon && y > 0 {
-            &recon[(y - 1) * row_bytes..y * row_bytes]
-        } else {
-            &prev_row_buf
         };
 
         for x in 0..w {
@@ -311,32 +407,50 @@ pub(crate) fn optimize_internal(
                 // Keep col 0 lossless (avoids propagating `a = 0` error across flat fills),
                 // pin transparent pixels, and pin opaque RGB directly beside `alpha == 0`
                 // so cutout edges never quantize against zeroed/hidden neighbor RGB.
-                let r_raw = if x == 0 || transparent {
-                    o - pred
+                let (rec_i, track_sd) = if x == 0 || transparent || (!is_alpha && borders_transparent) {
+                    (o, false)
                 } else if is_alpha {
                     if o == 0 || o == 255 {
-                        o - pred
+                        (o, false)
                     } else {
                         let aq = q.min(2.0);
                         let adz = dz.min(0.5);
-                        quantize_deadzone((o - pred) as f32 + noise * 0.5, aq, adz)
+                        let r_raw = quantize_deadzone((o - pred) as f32 + noise * 0.5, aq, adz);
+                        ((pred + r_raw).clamp(1, 254), false)
                     }
-                } else if borders_transparent {
-                    o - pred
                 } else {
-                    quantize_deadzone((o - pred) as f32 + noise, q, dz)
+                    let e_prev = if use_sd {
+                        if y > 0 {
+                            0.5 * (acc_curr[idx - bpp] + acc_prev[idx])
+                        } else {
+                            acc_curr[idx - bpp]
+                        }
+                    } else {
+                        0.0
+                    };
+                    let r_raw =
+                        quantize_deadzone((o - pred) as f32 + noise + params.sd_gain * e_prev, q, dz);
+                    let mut cand = (pred + r_raw).clamp(0, 255);
+                    if use_sd {
+                        cand = cand.clamp((o - max_e_clamp).max(0), (o + max_e_clamp).min(255));
+                        acc_curr[idx] =
+                            (SD_DECAY * e_prev + (o - cand) as f32).clamp(-params.sd_cap, params.sd_cap);
+                    }
+                    (cand, true)
                 };
 
-                let rec = if is_alpha && o != 0 && o != 255 {
-                    (pred + r_raw).clamp(1, 254) as u8
-                } else {
-                    (pred + r_raw).clamp(0, 255) as u8
-                };
+                if use_sd && !track_sd {
+                    acc_curr[idx] = 0.0;
+                }
+                let rec = rec_i as u8;
                 curr_row_buf[idx] = rec;
                 filtered.push(rec.wrapping_sub(pred as u8));
             }
         }
 
+        if use_sd {
+            std::mem::swap(&mut acc_prev, &mut acc_curr);
+        }
         if keep_recon {
             recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&curr_row_buf);
         } else {
