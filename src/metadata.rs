@@ -461,3 +461,202 @@ pub fn filter_chunks_for_output(
 
     (before_idat, after_idat)
 }
+
+/// Strips non-color ancillary metadata chunks directly from a PNG byte stream without
+/// decompressing or modifying `IHDR`, `PLTE`, `tRNS`, `bKGD`, `hIST`, `sBIT`, `sPLT`, `IDAT`,
+/// or `IEND`.
+///
+/// Retains compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`, `cLLI`,
+/// `mDCv`, `cLLi`), suppresses `sRGB` when `iCCP` is present, and deduplicates singleton color
+/// chunks (first wins) so the result matches `keep_metadata = false` semantics while keeping
+/// the original compressed pixel stream intact.
+///
+/// Returns `(output_bytes, stripped_any)`. When no chunks are removed, returns a verbatim copy
+/// of `input` with `stripped_any == false`.
+pub fn strip_non_color_chunks(input: &[u8]) -> Result<(Vec<u8>, bool), Error> {
+    if input.len() < PNG_SIGNATURE.len() || input[..8] != PNG_SIGNATURE {
+        return Err(Error::InvalidPng("missing or invalid PNG signature".into()));
+    }
+
+    struct ChunkSpan {
+        start: usize,
+        end: usize,
+        chunk_type: [u8; 4],
+        before_idat: bool,
+    }
+
+    let mut offset = PNG_SIGNATURE.len();
+    let mut saw_ihdr = false;
+    let mut idat_phase = IdatPhase::Before;
+    let mut idat_bytes: usize = 0;
+    let mut saw_iend = false;
+    let mut has_iccp = false;
+    let mut spans: Vec<ChunkSpan> = Vec::new();
+
+    while offset < input.len() {
+        let len_end = offset
+            .checked_add(4)
+            .ok_or_else(|| Error::InvalidPng("chunk offset overflow".into()))?;
+        let type_end = len_end
+            .checked_add(4)
+            .ok_or_else(|| Error::InvalidPng("chunk type offset overflow".into()))?;
+        if type_end > input.len() {
+            return Err(Error::InvalidPng("truncated chunk header".into()));
+        }
+        let length_u32 = u32::from_be_bytes([
+            input[offset],
+            input[offset + 1],
+            input[offset + 2],
+            input[offset + 3],
+        ]);
+        if length_u32 > MAX_PNG_CHUNK_LEN {
+            return Err(Error::InvalidPng(format!(
+                "chunk length {length_u32} exceeds RFC 2083 maximum 2^31 - 1"
+            )));
+        }
+        let chunk_type = [
+            input[len_end],
+            input[len_end + 1],
+            input[len_end + 2],
+            input[len_end + 3],
+        ];
+        if !chunk_type.iter().all(|b| b.is_ascii_alphabetic()) {
+            return Err(Error::InvalidPng(format!(
+                "invalid non-ASCII chunk type {chunk_type:?}"
+            )));
+        }
+        let data_end = type_end
+            .checked_add(length_u32 as usize)
+            .ok_or_else(|| Error::InvalidPng("chunk data length overflow".into()))?;
+        let crc_end = data_end
+            .checked_add(4)
+            .ok_or_else(|| Error::InvalidPng("chunk CRC offset overflow".into()))?;
+        if crc_end > input.len() {
+            return Err(Error::InvalidPng(format!(
+                "truncated chunk {chunk_type:?}"
+            )));
+        }
+
+        let data = &input[type_end..data_end];
+        let expected_crc = u32::from_be_bytes([
+            input[data_end],
+            input[data_end + 1],
+            input[data_end + 2],
+            input[data_end + 3],
+        ]);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&chunk_type);
+        hasher.update(data);
+        let actual_crc = hasher.finalize();
+        if actual_crc != expected_crc {
+            return Err(Error::InvalidCrc {
+                chunk_type,
+                expected: expected_crc,
+                actual: actual_crc,
+            });
+        }
+
+        if !saw_ihdr {
+            if &chunk_type != b"IHDR" {
+                return Err(Error::InvalidPng("first chunk must be IHDR".into()));
+            }
+            saw_ihdr = true;
+        } else if &chunk_type == b"IHDR" {
+            return Err(Error::InvalidPng("duplicate IHDR chunk".into()));
+        }
+
+        if &chunk_type == b"IDAT" {
+            match idat_phase {
+                IdatPhase::Before | IdatPhase::In => {
+                    idat_phase = IdatPhase::In;
+                    idat_bytes = idat_bytes.saturating_add(data.len());
+                }
+                IdatPhase::After => {
+                    return Err(Error::InvalidPng("non-contiguous IDAT chunks".into()));
+                }
+            }
+        } else if &chunk_type == b"IEND" {
+            if !data.is_empty() {
+                return Err(Error::InvalidPng(format!(
+                    "IEND chunk must be empty, got {} bytes",
+                    data.len()
+                )));
+            }
+            if crc_end != input.len() {
+                return Err(Error::InvalidPng(format!(
+                    "trailing {} bytes after IEND chunk",
+                    input.len() - crc_end
+                )));
+            }
+            saw_iend = true;
+        } else if idat_phase == IdatPhase::In {
+            idat_phase = IdatPhase::After;
+        }
+
+        let before_idat = idat_phase == IdatPhase::Before;
+        if before_idat && &chunk_type == b"iCCP" {
+            has_iccp = true;
+        }
+
+        spans.push(ChunkSpan {
+            start: offset,
+            end: crc_end,
+            chunk_type,
+            before_idat,
+        });
+        offset = crc_end;
+        if saw_iend {
+            break;
+        }
+    }
+
+    if !saw_ihdr {
+        return Err(Error::InvalidPng("missing IHDR chunk".into()));
+    }
+    if idat_phase == IdatPhase::Before || idat_bytes == 0 {
+        return Err(Error::InvalidPng("missing or empty IDAT stream".into()));
+    }
+    if !saw_iend {
+        return Err(Error::InvalidPng("missing IEND chunk".into()));
+    }
+
+    let mut seen_color_singletons: Vec<[u8; 4]> = Vec::new();
+    let mut keep_mask = Vec::with_capacity(spans.len());
+    let mut stripped_any = false;
+    let mut kept_bytes = PNG_SIGNATURE.len();
+
+    for span in &spans {
+        let ct = &span.chunk_type;
+        let keep = if is_excluded_chunk(ct) {
+            true
+        } else if is_color_chunk(ct) && span.before_idat {
+            if (ct == b"sRGB" && has_iccp) || seen_color_singletons.contains(ct) {
+                false
+            } else {
+                seen_color_singletons.push(*ct);
+                true
+            }
+        } else {
+            false
+        };
+        if keep {
+            kept_bytes = kept_bytes.saturating_add(span.end - span.start);
+        } else {
+            stripped_any = true;
+        }
+        keep_mask.push(keep);
+    }
+
+    if !stripped_any {
+        return Ok((input.to_vec(), false));
+    }
+
+    let mut out = Vec::with_capacity(kept_bytes);
+    out.extend_from_slice(&PNG_SIGNATURE);
+    for (span, &keep) in spans.iter().zip(&keep_mask) {
+        if keep {
+            out.extend_from_slice(&input[span.start..span.end]);
+        }
+    }
+    Ok((out, true))
+}

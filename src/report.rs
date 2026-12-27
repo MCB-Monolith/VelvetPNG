@@ -6,6 +6,9 @@ use crate::config::PixelLayout;
 /// equals `original_bytes` (the original PNG bytes were returned unchanged),
 /// while `output_layout`, `filter_counts`, `unique_filtered_symbols`, and
 /// `zero_residual_pct` reflect the attempted optimization pass for diagnostics.
+/// When `keep_metadata = false` and `skip_if_larger = true` strips ancillary chunks
+/// while keeping the original `IDAT`, `skipped_larger` is `false`, `output_layout`
+/// equals `input_layout`, and `filter_counts` is `[0; 5]`.
 #[derive(Debug, Clone)]
 pub struct OptimizationReport {
     /// Input size in bytes (PNG file size for PNG input, raw buffer size for raw pixel input).

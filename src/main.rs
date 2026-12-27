@@ -231,6 +231,44 @@ fn read_input_bounded(input_path: &Path) -> Result<Vec<u8>, String> {
     read_bounded_bytes(file, &input_path.display().to_string())
 }
 
+#[cfg(unix)]
+fn read_user_xattrs(path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let names = match xattr::list(path) {
+        Ok(iter) => iter,
+        Err(_) => return Vec::new(),
+    };
+    let mut saved = Vec::new();
+    for name in names {
+        let bytes = name.as_encoded_bytes();
+        // Skip privileged/filesystem-managed namespaces that cannot or should not be copied.
+        if bytes.starts_with(b"security.")
+            || bytes.starts_with(b"system.")
+            || bytes.starts_with(b"trusted.")
+        {
+            continue;
+        }
+        if let Ok(Some(value)) = xattr::get(path, &name) {
+            saved.push((name, value));
+        }
+    }
+    saved
+}
+
+#[cfg(unix)]
+fn apply_user_xattrs(file: &fs::File, xattrs: &[(std::ffi::OsString, Vec<u8>)]) {
+    use xattr::FileExt;
+    for (name, value) in xattrs {
+        if let Err(err) = file.set_xattr(name, value)
+            && !matches!(
+                err.kind(),
+                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+            )
+        {
+            eprintln!("warning: failed to preserve xattr {:?}: {err}", name);
+        }
+    }
+}
+
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     // Refuse to follow existing symlinks to avoid overwriting arbitrary target files.
     let existing_perms = match fs::symlink_metadata(dest) {
@@ -242,6 +280,13 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         }
         Ok(meta) if meta.is_file() => Some(meta.permissions()),
         _ => None,
+    };
+
+    #[cfg(unix)]
+    let saved_xattrs = if existing_perms.is_some() {
+        read_user_xattrs(dest)
+    } else {
+        Vec::new()
     };
 
     let parent = match dest.parent() {
@@ -285,6 +330,10 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
                 tmp_file.set_permissions(perms)?;
             }
         }
+        #[cfg(unix)]
+        if !saved_xattrs.is_empty() {
+            apply_user_xattrs(&tmp_file, &saved_xattrs);
+        }
         tmp_file.sync_all()?;
         Ok(())
     })();
@@ -309,6 +358,17 @@ fn print_report(label: &str, report: &OptimizationReport) {
             "{label}: {} -> {} bytes (+0.0%) [{}x{} {:?}, {:.1} ms] (kept original)",
             report.original_bytes,
             report.output_bytes,
+            report.width,
+            report.height,
+            report.input_layout,
+            report.elapsed_ms,
+        );
+    } else if report.filter_counts == [0; 5] {
+        eprintln!(
+            "{label}: {} -> {} bytes ({:+.1}%) [{}x{} {:?}, {:.1} ms] (stripped metadata, kept IDAT)",
+            report.original_bytes,
+            report.output_bytes,
+            report.savings_percent(),
             report.width,
             report.height,
             report.input_layout,

@@ -353,3 +353,97 @@ fn cli_quality_zero_and_hundred_and_presets() {
         assert_eq!((w, h), (32, 32));
     }
 }
+
+#[test]
+fn cli_strip_removes_metadata_even_when_skip_if_larger() {
+    let dir = TempDir::new("strip_skip");
+    let src_path = dir.path().join("secret.png");
+    let out_path = dir.path().join("clean.png");
+
+    let mut base = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut base, 1, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::High);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&[42]).expect("data");
+    }
+    let secret = b"Prompt\0do-not-leak-this-secret";
+    let mut with_secret = Vec::from(&base[..8]);
+    let mut off = 8usize;
+    while off < base.len() {
+        let len = u32::from_be_bytes(base[off..off + 4].try_into().unwrap()) as usize;
+        let ct = &base[off + 4..off + 8];
+        let end = off + 12 + len;
+        with_secret.extend_from_slice(&base[off..end]);
+        if ct == b"IHDR" {
+            with_secret.extend_from_slice(&(secret.len() as u32).to_be_bytes());
+            with_secret.extend_from_slice(b"tEXt");
+            with_secret.extend_from_slice(secret);
+            let mut h = crc32fast::Hasher::new();
+            h.update(b"tEXt");
+            h.update(secret);
+            with_secret.extend_from_slice(&h.finalize().to_be_bytes());
+        }
+        off = end;
+    }
+
+    // Separate output (-o) without --force must strip metadata.
+    fs::write(&src_path, &with_secret).unwrap();
+    let res_out = Command::new(BIN)
+        .args([
+            src_path.to_str().unwrap(),
+            "-o",
+            out_path.to_str().unwrap(),
+            "--strip",
+            "--level",
+            "1",
+            "--verbose",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_out.status.code(), Some(0));
+    let clean_bytes = fs::read(&out_path).unwrap();
+    assert!(!clean_bytes.windows(secret.len()).any(|w| w == secret));
+    let stderr = String::from_utf8_lossy(&res_out.stderr);
+    assert!(stderr.contains("stripped metadata"), "unexpected stderr: {stderr}");
+
+    // In-place overwrite without --force must strip metadata too.
+    let res_inplace = Command::new(BIN)
+        .args([src_path.to_str().unwrap(), "--strip", "--level", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(res_inplace.status.code(), Some(0));
+    let inplace_bytes = fs::read(&src_path).unwrap();
+    assert!(!inplace_bytes.windows(secret.len()).any(|w| w == secret));
+    assert_eq!(inplace_bytes, base);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_inplace_preserves_user_xattrs() {
+    let dir = TempDir::new("xattr_preserve");
+    let path = dir.path().join("tagged.png");
+    fs::write(&path, make_test_png(64, 64)).unwrap();
+
+    let tag_name = "user.xdg.tags";
+    let tag_val = b"portrait,favorite";
+    if let Err(err) = xattr::set(&path, tag_name, tag_val) {
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+        ) {
+            return;
+        }
+        panic!("unexpected xattr::set error: {err}");
+    }
+
+    let status = Command::new(BIN)
+        .args([path.to_str().unwrap(), "--preset", "balanced", "--force"])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let got = xattr::get(&path, tag_name).expect("xattr::get");
+    assert_eq!(got.as_deref(), Some(&tag_val[..]));
+}

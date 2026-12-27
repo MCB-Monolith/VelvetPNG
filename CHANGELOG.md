@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Added
+- `metadata::strip_non_color_chunks` helper to strip non-color ancillary metadata chunks directly without decompressing or modifying `IHDR`, `PLTE`, `tRNS`, `bKGD`, `hIST`, `sBIT`, `sPLT`, `IDAT`, or `IEND` (preserving compatible color chunks, resolving `iCCP` over `sRGB`, and deduplicating singleton color chunks).
+- `repository` and `readme` package metadata in `Cargo.toml` for crates.io publishing.
+- Zone-split quality metrics (`Detail: mask < 0.7`, `Smooth: mask >= 0.7`) in `examples/eval_suite.rs` and `README.md`.
+- Regression tests covering `--strip` / `keep_metadata = false` under `skip_if_larger = true` (library and CLI, in-place and `-o`) and Unix `user.*` extended attribute preservation on in-place overwrite.
+
+### Fixed
+- **Metadata leak under `--strip` / `keep_metadata = false` with `skip_if_larger = true`:** `optimize_png_bytes_internal` no longer returns unstripped raw input bytes when re-encoding does not shrink the file. Instead, it strips non-color ancillary chunks via `metadata::strip_non_color_chunks` and compares the re-encoded output against the stripped lossless size (`skipped_larger = false` when chunks were removed so the CLI writes the stripped file and reports real savings).
+- **Unix extended attribute loss on in-place overwrite:** `write_file_atomic` now preserves non-privileged extended attributes (e.g., `user.xdg.tags`, ratings, comments) via optional Unix-only `xattr 1.7` (enabled solely under the `cli` feature; zero extra dependencies for library builds).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

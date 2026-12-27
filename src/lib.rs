@@ -180,12 +180,66 @@ fn optimize_png_bytes_internal<F: FnMut(u32, u32)>(
     )?;
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let skipped_larger = config.skip_if_larger && encoded.len() >= input.len();
-    let (output, output_bytes) = if skipped_larger {
-        (input.to_vec(), input.len())
+    let (
+        output,
+        output_bytes,
+        skipped_larger,
+        report_output_layout,
+        report_filters,
+        report_syms,
+        report_zeros,
+    ) = if !config.keep_metadata && config.skip_if_larger {
+        // When metadata stripping is requested, never return raw unstripped input bytes.
+        // Compare against the original IDAT with non-color ancillary chunks removed so we
+        // neither leak private metadata nor accept a worse/larger re-encoded IDAT.
+        let (stripped_orig, stripped_any) = metadata::strip_non_color_chunks(input)?;
+        if encoded.len() >= stripped_orig.len() {
+            let len = stripped_orig.len();
+            (
+                stripped_orig,
+                len,
+                !stripped_any,
+                decoded.layout,
+                [0u32; 5],
+                0usize,
+                0.0f64,
+            )
+        } else {
+            let len = encoded.len();
+            (
+                encoded,
+                len,
+                false,
+                output_layout,
+                filter_counts,
+                unique_filtered_symbols,
+                zero_residual_pct,
+            )
+        }
     } else {
-        let len = encoded.len();
-        (encoded, len)
+        let skipped = config.skip_if_larger && encoded.len() >= input.len();
+        if skipped {
+            (
+                input.to_vec(),
+                input.len(),
+                true,
+                output_layout,
+                filter_counts,
+                unique_filtered_symbols,
+                zero_residual_pct,
+            )
+        } else {
+            let len = encoded.len();
+            (
+                encoded,
+                len,
+                false,
+                output_layout,
+                filter_counts,
+                unique_filtered_symbols,
+                zero_residual_pct,
+            )
+        }
     };
 
     let report = OptimizationReport {
@@ -195,10 +249,10 @@ fn optimize_png_bytes_internal<F: FnMut(u32, u32)>(
         width: decoded.width,
         height: decoded.height,
         input_layout: decoded.layout,
-        output_layout,
-        filter_counts,
-        unique_filtered_symbols,
-        zero_residual_pct,
+        output_layout: report_output_layout,
+        filter_counts: report_filters,
+        unique_filtered_symbols: report_syms,
+        zero_residual_pct: report_zeros,
         elapsed_ms,
     };
 

@@ -1,9 +1,11 @@
 [package]
 name = "velvetpng"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/MCB-Monolith/VelvetPNG"
+readme = "README.md"
 description = "Perceptual near-lossless truecolor PNG optimizer engineered for portraits, smooth gradients, and fine microtextures."
 keywords = ["png", "image", "compression", "optimizer", "perceptual"]
 categories = ["multimedia::images", "compression", "command-line-utilities"]
@@ -11,7 +13,7 @@ categories = ["multimedia::images", "compression", "command-line-utilities"]
 [features]
 default = ["cli"]
 parallel = ["dep:rayon"]
-cli = ["dep:clap", "parallel"]
+cli = ["dep:clap", "parallel", "dep:xattr"]
 
 [dependencies]
 png = "0.18"
@@ -20,6 +22,9 @@ crc32fast = "1.5"
 thiserror = "2.0"
 clap = { version = "4.5", features = ["derive"], optional = true }
 rayon = { version = "1.10", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+xattr = { version = "1.7", optional = true }
 
 [[bin]]
 name = "velvetpng"

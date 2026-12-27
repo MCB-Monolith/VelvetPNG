@@ -220,6 +220,90 @@ fn optimize_png_bytes_skip_if_larger_returns_original() {
 }
 
 #[test]
+fn optimize_png_bytes_strip_never_leaks_metadata_under_skip_if_larger() {
+    // 1x1 high-compression PNG with private tEXt + eXIf + sRGB + iCCP (sRGB must drop, iCCP kept).
+    let mut base = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut base, 1, 1);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::High);
+        let mut writer = encoder.write_header().expect("header");
+        writer.write_image_data(&[100, 110, 120]).expect("data");
+    }
+    let inject = |png_bytes: &[u8], chunks: &[(&[u8; 4], &[u8])]| -> Vec<u8> {
+        let mut out = Vec::from(&png_bytes[..8]);
+        let mut off = 8usize;
+        while off < png_bytes.len() {
+            let len = u32::from_be_bytes(png_bytes[off..off + 4].try_into().unwrap()) as usize;
+            let ct: [u8; 4] = png_bytes[off + 4..off + 8].try_into().unwrap();
+            let end = off + 12 + len;
+            out.extend_from_slice(&png_bytes[off..end]);
+            if &ct == b"IHDR" {
+                for &(t, data) in chunks {
+                    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                    out.extend_from_slice(t);
+                    out.extend_from_slice(data);
+                    let mut h = crc32fast::Hasher::new();
+                    h.update(t);
+                    h.update(data);
+                    out.extend_from_slice(&h.finalize().to_be_bytes());
+                }
+            }
+            off = end;
+        }
+        out
+    };
+    let secret = b"Prompt\0top secret workflow payload";
+    let with_meta = inject(
+        &base,
+        &[
+            (b"sRGB", &[0]),
+            (b"iCCP", b"ICC\0\0\x78\x9c\x03\x00\x00\x00\x00\x01"),
+            (b"tEXt", secret),
+            (b"eXIf", b"Exif\0\0MM\0*\0\0\0\x08"),
+            (b"pHYs", &[0, 0, 11, 19, 0, 0, 11, 19, 1]),
+        ],
+    );
+
+    // Case 1: Lossless level 1 re-encode is larger than stripped original; must strip without leaking.
+    let mut cfg = OptimizeConfig::from_preset(Preset::Lossless);
+    cfg.compression_level = 1;
+    cfg.keep_metadata = false;
+    cfg.skip_if_larger = true;
+    let (out, report) = optimize_png_bytes(&with_meta, &cfg).expect("strip skip_if_larger");
+    assert!(!report.skipped_larger, "must report modification when metadata was stripped");
+    assert_eq!(report.output_layout, PixelLayout::Rgb8);
+    assert_eq!(report.filter_counts, [0; 5]);
+    assert!(out.len() < with_meta.len());
+    let parsed = velvetpng::metadata::parse_and_validate_chunks(&out).expect("valid output");
+    assert!(!parsed.contains(b"tEXt"));
+    assert!(!parsed.contains(b"eXIf"));
+    assert!(!parsed.contains(b"pHYs"));
+    assert!(!parsed.contains(b"sRGB"), "sRGB must be dropped when iCCP is present");
+    assert!(parsed.contains(b"iCCP"), "compatible iCCP color chunk must be kept");
+
+    // Case 2: Already-stripped input with no shrink -> returns verbatim with skipped_larger = true.
+    let (out2, report2) = optimize_png_bytes(&out, &cfg).expect("already stripped");
+    assert!(report2.skipped_larger);
+    assert_eq!(out2, out);
+
+    // Case 3: Input has large tEXt so lossy re-encode < input, yet lossy re-encode >= stripped_orig.
+    // Must prefer the strictly smaller lossless stripped original (no unnecessary pixel damage).
+    let mut huge_text = b"Comment\0".to_vec();
+    huge_text.extend(std::iter::repeat_n(b'A', 4096));
+    let with_huge_meta = inject(&base, &[(b"tEXt", &huge_text)]);
+    let mut cfg_lossy = OptimizeConfig::from_preset(Preset::Balanced);
+    cfg_lossy.compression_level = 1;
+    cfg_lossy.keep_metadata = false;
+    cfg_lossy.skip_if_larger = true;
+    let (out3, rep3) = optimize_png_bytes(&with_huge_meta, &cfg_lossy).expect("strip huge meta");
+    assert!(!rep3.skipped_larger);
+    assert_eq!(out3, base, "should keep smaller lossless stripped PNG instead of re-encoding");
+    assert_eq!(rep3.filter_counts, [0; 5]);
+}
+
+#[test]
 fn optimize_raw_pixels_compacts_and_validates() {
     let w = 16;
     let h = 16;
