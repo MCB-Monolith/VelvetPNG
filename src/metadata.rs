@@ -466,10 +466,14 @@ pub fn filter_chunks_for_output(
 /// decompressing or modifying `IHDR`, `PLTE`, `tRNS`, `bKGD`, `hIST`, `sBIT`, `sPLT`, `IDAT`,
 /// or `IEND`.
 ///
-/// Retains compatible color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`, `cLLI`,
-/// `mDCv`, `cLLi`), suppresses `sRGB` when `iCCP` is present, and deduplicates singleton color
-/// chunks (first wins) so the result matches `keep_metadata = false` semantics while keeping
-/// the original compressed pixel stream intact.
+/// Validates full PNG framing (signature, RFC 2083 length bounds, ASCII chunk types, CRC-32,
+/// 13-byte `IHDR` first, no `acTL` / APNG, no unknown critical chunks, contiguous non-empty
+/// `IDAT`, empty `IEND` at EOF) in up to three streaming passes with zero per-chunk heap allocation.
+/// Inspects the entire caller-provided slice without applying `DEFAULT_MAX_METADATA_BYTES`.
+///
+/// Retains compatible pre-`IDAT` color chunks (`sRGB`, `gAMA`, `cHRM`, `iCCP`, `cICP`, `mDCV`,
+/// `cLLI`, `mDCv`, `cLLi`), drops spec-invalid post-`IDAT` color chunks, suppresses `sRGB` when
+/// `iCCP` is present, and deduplicates singleton color chunks (first wins).
 ///
 /// Returns `(output_bytes, stripped_any)`. When no chunks are removed, returns a verbatim copy
 /// of `input` with `stripped_any == false`.
@@ -478,20 +482,29 @@ pub fn strip_non_color_chunks(input: &[u8]) -> Result<(Vec<u8>, bool), Error> {
         return Err(Error::InvalidPng("missing or invalid PNG signature".into()));
     }
 
-    struct ChunkSpan {
-        start: usize,
-        end: usize,
-        chunk_type: [u8; 4],
-        before_idat: bool,
-    }
+    let keep_chunk = |ct: &[u8; 4], before_idat: bool, has_iccp: bool, seen: &mut Vec<[u8; 4]>| {
+        if is_excluded_chunk(ct) {
+            true
+        } else if is_color_chunk(ct) && before_idat {
+            if (ct == b"sRGB" && has_iccp) || seen.contains(ct) {
+                false
+            } else {
+                seen.push(*ct);
+                true
+            }
+        } else {
+            false
+        }
+    };
 
+    // Pass 1: validate every chunk structurally (including CRC-32) and detect pre-IDAT `iCCP`
+    // without allocating a per-chunk vector (prevents zero-length chunk flood amplification).
     let mut offset = PNG_SIGNATURE.len();
     let mut saw_ihdr = false;
     let mut idat_phase = IdatPhase::Before;
     let mut idat_bytes: usize = 0;
     let mut saw_iend = false;
     let mut has_iccp = false;
-    let mut spans: Vec<ChunkSpan> = Vec::new();
 
     while offset < input.len() {
         let len_end = offset
@@ -560,9 +573,28 @@ pub fn strip_non_color_chunks(input: &[u8]) -> Result<(Vec<u8>, bool), Error> {
             if &chunk_type != b"IHDR" {
                 return Err(Error::InvalidPng("first chunk must be IHDR".into()));
             }
+            if data.len() != 13 {
+                return Err(Error::InvalidPng(format!(
+                    "IHDR must be 13 bytes, got {}",
+                    data.len()
+                )));
+            }
             saw_ihdr = true;
         } else if &chunk_type == b"IHDR" {
             return Err(Error::InvalidPng("duplicate IHDR chunk".into()));
+        }
+
+        if &chunk_type == b"acTL" {
+            return Err(Error::InvalidPng(
+                "animated PNG (APNG) is not supported".into(),
+            ));
+        }
+
+        // Reject unknown critical chunks (RFC 2083 §3.3: bit 5 of byte 0 == 0).
+        if (chunk_type[0] & 0x20) == 0 && !is_excluded_chunk(&chunk_type) {
+            return Err(Error::InvalidPng(format!(
+                "unsupported critical chunk {chunk_type:?}"
+            )));
         }
 
         if &chunk_type == b"IDAT" {
@@ -589,25 +621,16 @@ pub fn strip_non_color_chunks(input: &[u8]) -> Result<(Vec<u8>, bool), Error> {
                 )));
             }
             saw_iend = true;
+            break;
         } else if idat_phase == IdatPhase::In {
             idat_phase = IdatPhase::After;
         }
 
-        let before_idat = idat_phase == IdatPhase::Before;
-        if before_idat && &chunk_type == b"iCCP" {
+        if idat_phase == IdatPhase::Before && &chunk_type == b"iCCP" {
             has_iccp = true;
         }
 
-        spans.push(ChunkSpan {
-            start: offset,
-            end: crc_end,
-            chunk_type,
-            before_idat,
-        });
         offset = crc_end;
-        if saw_iend {
-            break;
-        }
     }
 
     if !saw_ihdr {
@@ -620,42 +643,59 @@ pub fn strip_non_color_chunks(input: &[u8]) -> Result<(Vec<u8>, bool), Error> {
         return Err(Error::InvalidPng("missing IEND chunk".into()));
     }
 
+    // Pass 2: compute exact kept length / stripped_any with at most 9 singleton color entries.
     let mut seen_color_singletons: Vec<[u8; 4]> = Vec::new();
-    let mut keep_mask = Vec::with_capacity(spans.len());
     let mut stripped_any = false;
     let mut kept_bytes = PNG_SIGNATURE.len();
-
-    for span in &spans {
-        let ct = &span.chunk_type;
-        let keep = if is_excluded_chunk(ct) {
-            true
-        } else if is_color_chunk(ct) && span.before_idat {
-            if (ct == b"sRGB" && has_iccp) || seen_color_singletons.contains(ct) {
-                false
-            } else {
-                seen_color_singletons.push(*ct);
-                true
-            }
-        } else {
-            false
-        };
-        if keep {
-            kept_bytes = kept_bytes.saturating_add(span.end - span.start);
+    let mut phase = IdatPhase::Before;
+    let mut pos = PNG_SIGNATURE.len();
+    while pos < input.len() {
+        let len = u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]])
+            as usize;
+        let ct = [input[pos + 4], input[pos + 5], input[pos + 6], input[pos + 7]];
+        let end = pos + 12 + len;
+        if &ct == b"IDAT" {
+            phase = IdatPhase::In;
+        } else if &ct != b"IEND" && phase == IdatPhase::In {
+            phase = IdatPhase::After;
+        }
+        if keep_chunk(&ct, phase == IdatPhase::Before, has_iccp, &mut seen_color_singletons) {
+            kept_bytes = kept_bytes.saturating_add(end - pos);
         } else {
             stripped_any = true;
         }
-        keep_mask.push(keep);
+        pos = end;
+        if &ct == b"IEND" {
+            break;
+        }
     }
 
     if !stripped_any {
         return Ok((input.to_vec(), false));
     }
 
+    // Pass 3: stream kept raw chunk slices directly into the output buffer.
+    seen_color_singletons.clear();
+    phase = IdatPhase::Before;
+    pos = PNG_SIGNATURE.len();
     let mut out = Vec::with_capacity(kept_bytes);
     out.extend_from_slice(&PNG_SIGNATURE);
-    for (span, &keep) in spans.iter().zip(&keep_mask) {
-        if keep {
-            out.extend_from_slice(&input[span.start..span.end]);
+    while pos < input.len() {
+        let len = u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]])
+            as usize;
+        let ct = [input[pos + 4], input[pos + 5], input[pos + 6], input[pos + 7]];
+        let end = pos + 12 + len;
+        if &ct == b"IDAT" {
+            phase = IdatPhase::In;
+        } else if &ct != b"IEND" && phase == IdatPhase::In {
+            phase = IdatPhase::After;
+        }
+        if keep_chunk(&ct, phase == IdatPhase::Before, has_iccp, &mut seen_color_singletons) {
+            out.extend_from_slice(&input[pos..end]);
+        }
+        pos = end;
+        if &ct == b"IEND" {
+            break;
         }
     }
     Ok((out, true))

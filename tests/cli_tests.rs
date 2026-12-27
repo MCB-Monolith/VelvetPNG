@@ -446,4 +446,76 @@ fn cli_inplace_preserves_user_xattrs() {
     assert_eq!(status.code(), Some(0));
     let got = xattr::get(&path, tag_name).expect("xattr::get");
     assert_eq!(got.as_deref(), Some(&tag_val[..]));
+
+    // Also verify read-only (0444) files retain both `user.*` xattrs and exact 0444 mode.
+    use std::os::unix::fs::PermissionsExt;
+    let ro_path = dir.path().join("readonly_tagged.png");
+    fs::write(&ro_path, make_test_png(64, 64)).unwrap();
+    xattr::set(&ro_path, tag_name, tag_val).expect("xattr::set ro");
+    fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let ro_status = Command::new(BIN)
+        .args([ro_path.to_str().unwrap(), "--preset", "balanced", "--force"])
+        .status()
+        .unwrap();
+    assert_eq!(ro_status.code(), Some(0));
+    let ro_mode = fs::metadata(&ro_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(ro_mode, 0o444, "must restore exact 0444 mode");
+    let ro_got = xattr::get(&ro_path, tag_name).expect("xattr::get ro");
+    assert_eq!(
+        ro_got.as_deref(),
+        Some(&tag_val[..]),
+        "user.* xattr must survive in-place overwrite of 0444 file"
+    );
+
+    // Also verify writable (0644) file retains `user.*` xattrs under restrictive `umask 0222`.
+    let um_path = dir.path().join("umask_tagged.png");
+    fs::write(&um_path, make_test_png(64, 64)).unwrap();
+    fs::set_permissions(&um_path, fs::Permissions::from_mode(0o644)).unwrap();
+    xattr::set(&um_path, tag_name, tag_val).expect("xattr::set um");
+    let um_out = Command::new("sh")
+        .args([
+            "-c",
+            "umask 0222 && exec \"$1\" \"$2\" --preset balanced --force",
+            "sh",
+            BIN,
+            um_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        um_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&um_out.stderr)
+    );
+    let um_mode = fs::metadata(&um_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(um_mode, 0o644, "must restore exact 0644 mode");
+    let um_got = xattr::get(&um_path, tag_name).expect("xattr::get um");
+    assert_eq!(
+        um_got.as_deref(),
+        Some(&tag_val[..]),
+        "user.* xattr must survive under restrictive umask 0222"
+    );
+
+    // Refuse overwriting non-regular destinations (e.g. a directory or FIFO).
+    let in_path = dir.path().join("src.png");
+    fs::write(&in_path, make_test_png(16, 16)).unwrap();
+    let dest_dir = dir.path().join("subdir");
+    fs::create_dir(&dest_dir).unwrap();
+    let dir_out = Command::new(BIN)
+        .args([
+            in_path.to_str().unwrap(),
+            "-o",
+            dest_dir.to_str().unwrap(),
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(dir_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&dir_out.stderr).contains("non-regular file"),
+        "stderr: {}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
 }

@@ -1,6 +1,6 @@
 [package]
 name = "velvetpng"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -13,7 +13,7 @@ categories = ["multimedia::images", "compression", "command-line-utilities"]
 [features]
 default = ["cli"]
 parallel = ["dep:rayon"]
-cli = ["dep:clap", "parallel", "dep:xattr"]
+cli = ["dep:clap", "parallel", "dep:xattr", "dep:libc"]
 
 [dependencies]
 png = "0.18"
@@ -24,6 +24,7 @@ clap = { version = "4.5", features = ["derive"], optional = true }
 rayon = { version = "1.10", optional = true }
 
 [target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 xattr = { version = "1.7", optional = true }
 
 [[bin]]

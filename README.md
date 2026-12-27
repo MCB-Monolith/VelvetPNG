@@ -69,27 +69,27 @@ Notes on table metrics:
 - On tiny 1-row inputs such as `edge_64x1`, the default `skip_if_larger = true` returns the original 77-byte PNG unchanged. On tiny 17×13 noise (`edge_17x13`), `Compact` (`313 B`) still slightly exceeds `Balanced` (`303 B`) due to DEFLATE framing variance on 221 pixels.
 - Trade-off vs the prior feedback-free `VelvetAvg`: 2D leaky feedback deliberately trades compression ratio and slight encoding time to suppress rising-slope deadzone bias and subpixel shift (e.g., `Balanced` `portrait_skin_grain`: `39,117 -> 41,758 B`, `Bias -0.052 -> -0.028`; `hair_edges_bokeh`: `62,564 -> 66,605 B`, `Bias -0.107 -> -0.057`; `Compact` `microtexture_pores`: `48,606 -> 50,580 B`, `PSNR 45.01 -> 44.04 dB`, `Bias -0.052 -> -0.014`).
 
-### Zone-Split Quality (`VisualMask`: Detail `< 0.7` vs Smooth `>= 0.7`)
+### Zone-Split Quality (`VisualMask`: Detail `< 0.7`, Transition `0.7..0.99`, Smooth `>= 0.99`)
 
-Measured by `eval_suite` on the same corpus to verify that `VisualMask` keeps sharp detail intact while steering extra loss into smooth regions (`DetExact%` / `SmExact%` = percentage of channel samples unchanged at error `0`):
+Measured by `eval_suite` on the same corpus (`*Ex%` = percentage of channel samples unchanged at error `0`):
 
-| Image | Preset | Det % | Det MAE | Det Exact % | Det MaxE | Sm MAE | Sm Exact % | Sm MaxE |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `portrait_skin_grain` | Archival | 1.7% | 0.200 | 80.0% | 1 | 0.664 | 33.6% | 2 |
-| `portrait_skin_grain` | Balanced | 1.7% | 0.594 | 42.3% | 2 | 1.000 | 25.2% | 2 |
-| `portrait_skin_grain` | Compact | 1.7% | 0.647 | 41.8% | 3 | 1.325 | 20.4% | 3 |
-| `hair_edges_bokeh` | Archival | 33.7% | 0.050 | 95.0% | 1 | 0.661 | 33.9% | 2 |
-| `hair_edges_bokeh` | Balanced | 33.7% | 0.519 | 48.4% | 2 | 0.946 | 28.0% | 2 |
-| `hair_edges_bokeh` | Compact | 33.7% | 0.534 | 47.9% | 3 | 1.122 | 25.3% | 3 |
-| `microtexture_pores` | Archival | 5.0% | 0.476 | 52.4% | 1 | 0.659 | 34.2% | 2 |
-| `microtexture_pores` | Balanced | 5.0% | 0.722 | 34.8% | 2 | 0.989 | 25.6% | 2 |
-| `microtexture_pores` | Compact | 5.0% | 0.872 | 29.9% | 3 | 1.320 | 20.6% | 3 |
-| `alpha_cutout_feather` | Archival | 12.6% | 0.281 | 71.9% | 1 | 0.201 | 79.9% | 2 |
-| `alpha_cutout_feather` | Balanced | 12.6% | 0.487 | 53.0% | 2 | 0.297 | 77.6% | 2 |
-| `alpha_cutout_feather` | Compact | 12.6% | 0.557 | 50.7% | 3 | 0.375 | 76.3% | 3 |
-| `grayscale_portrait` | Archival | 1.7% | 0.117 | 88.3% | 1 | 0.664 | 33.6% | 2 |
-| `grayscale_portrait` | Balanced | 1.7% | 0.561 | 45.1% | 2 | 1.000 | 25.2% | 2 |
-| `grayscale_portrait` | Compact | 1.7% | 0.586 | 45.0% | 3 | 1.321 | 20.5% | 3 |
+| Image | Preset | Det % | Mid % | Sm % | Det MAE | Det Ex% | Mid MAE | Mid Ex% | Sm MAE | Sm Ex% |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `portrait_skin_grain` | Archival | 1.7% | 16.7% | 81.5% | 0.200 | 80.0% | 0.659 | 34.2% | 0.665 | 33.5% |
+| `portrait_skin_grain` | Balanced | 1.7% | 16.7% | 81.5% | 0.594 | 42.3% | 0.976 | 26.8% | 1.005 | 24.9% |
+| `portrait_skin_grain` | Compact | 1.7% | 16.7% | 81.5% | 0.647 | 41.8% | 1.527 | 17.4% | 1.284 | 21.0% |
+| `hair_edges_bokeh` | Archival | 33.7% | 8.6% | 57.8% | 0.050 | 95.0% | 0.661 | 34.1% | 0.661 | 33.9% |
+| `hair_edges_bokeh` | Balanced | 33.7% | 8.6% | 57.8% | 0.519 | 48.4% | 0.971 | 26.5% | 0.942 | 28.2% |
+| `hair_edges_bokeh` | Compact | 33.7% | 8.6% | 57.8% | 0.534 | 47.9% | 1.249 | 21.7% | 1.103 | 25.8% |
+| `microtexture_pores` | Archival | 5.0% | 73.3% | 21.7% | 0.476 | 52.4% | 0.660 | 34.2% | 0.658 | 34.2% |
+| `microtexture_pores` | Balanced | 5.0% | 73.3% | 21.7% | 0.722 | 34.8% | 0.990 | 25.4% | 0.982 | 26.4% |
+| `microtexture_pores` | Compact | 5.0% | 73.3% | 21.7% | 0.872 | 29.9% | 1.330 | 20.4% | 1.286 | 21.5% |
+| `alpha_cutout_feather` | Archival | 12.6% | 5.9% | 81.6% | 0.281 | 71.9% | 0.532 | 46.9% | 0.177 | 82.3% |
+| `alpha_cutout_feather` | Balanced | 12.6% | 5.9% | 81.6% | 0.487 | 53.0% | 0.753 | 41.4% | 0.264 | 80.2% |
+| `alpha_cutout_feather` | Compact | 12.6% | 5.9% | 81.6% | 0.557 | 50.7% | 1.052 | 35.8% | 0.326 | 79.3% |
+| `grayscale_portrait` | Archival | 1.7% | 18.1% | 80.2% | 0.117 | 88.3% | 0.667 | 33.4% | 0.664 | 33.6% |
+| `grayscale_portrait` | Balanced | 1.7% | 18.1% | 80.2% | 0.561 | 45.1% | 0.974 | 26.6% | 1.006 | 24.9% |
+| `grayscale_portrait` | Compact | 1.7% | 18.1% | 80.2% | 0.586 | 45.0% | 1.480 | 18.8% | 1.285 | 20.9% |
 
 ### Large Smooth Gradients (1920×1080)
 
@@ -141,7 +141,7 @@ velvetpng *.png --preset balanced --strip --jobs 4
 
 - **Minimal single-threaded library** (`default-features = false`): zero `rayon` and zero `clap` dependencies.
 - **Multi-threaded library without CLI** (`default-features = false, features = ["parallel"]`): enables parallel `VisualMask` strip computation via `rayon` for images with `>= 65,536` pixels.
-- **Default (`cli`)**: enables `clap` + `parallel` for the CLI binary, parallel `VisualMask`, and parallel batch file processing.
+- **Default (`cli`)**: enables `clap` + `parallel` (plus Unix-only `xattr` and `libc`) for the CLI binary, parallel `VisualMask`, and parallel batch file processing.
 
 ```toml
 [dependencies]

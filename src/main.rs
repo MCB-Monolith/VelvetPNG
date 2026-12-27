@@ -92,10 +92,10 @@ struct Cli {
 }
 
 fn build_config(cli: &Cli) -> Result<OptimizeConfig, String> {
-    if let Some(q) = cli.quality
-        && q > 100
-    {
-        return Err(format!("invalid --quality value {q}: must be in 0..=100"));
+    if let Some(q) = cli.quality {
+        if q > 100 {
+            return Err(format!("invalid --quality value {q}: must be in 0..=100"));
+        }
     }
     if !(1..=9).contains(&cli.level) {
         return Err(format!(
@@ -130,11 +130,10 @@ fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
         return true;
     }
     #[cfg(unix)]
-    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b))
-        && ma.dev() == mb.dev()
-        && ma.ino() == mb.ino()
-    {
-        return true;
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+        if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+            return true;
+        }
     }
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
@@ -232,10 +231,36 @@ fn read_input_bounded(input_path: &Path) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(unix)]
-fn read_user_xattrs(path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
-    let names = match xattr::list(path) {
+fn read_user_xattrs(path: &Path) -> io::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+    use xattr::FileExt;
+
+    // Open with O_NOFOLLOW | O_NONBLOCK so a concurrent swap to a symlink cannot leak its
+    // xattrs (relevant on macOS/FreeBSD) and a swap to a FIFO cannot block.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite symlink '{}'", path.display()),
+            ));
+        }
+        // On write-only existing files (e.g. `-o` onto 0200) or vanished targets, skip xattr copy.
+        Err(_) => return Ok(Vec::new()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite non-regular file '{}'", path.display()),
+        ));
+    }
+
+    let names = match file.list_xattr() {
         Ok(iter) => iter,
-        Err(_) => return Vec::new(),
+        Err(_) => return Ok(Vec::new()),
     };
     let mut saved = Vec::new();
     for name in names {
@@ -247,30 +272,27 @@ fn read_user_xattrs(path: &Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
         {
             continue;
         }
-        if let Ok(Some(value)) = xattr::get(path, &name) {
+        if let Ok(Some(value)) = file.get_xattr(&name) {
             saved.push((name, value));
         }
     }
-    saved
+    Ok(saved)
 }
 
 #[cfg(unix)]
 fn apply_user_xattrs(file: &fs::File, xattrs: &[(std::ffi::OsString, Vec<u8>)]) {
     use xattr::FileExt;
     for (name, value) in xattrs {
-        if let Err(err) = file.set_xattr(name, value)
-            && !matches!(
-                err.kind(),
-                io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
-            )
-        {
-            eprintln!("warning: failed to preserve xattr {:?}: {err}", name);
+        if let Err(err) = file.set_xattr(name, value) {
+            if !matches!(err.kind(), io::ErrorKind::Unsupported | io::ErrorKind::NotFound) {
+                eprintln!("warning: failed to preserve xattr {:?}: {err}", name);
+            }
         }
     }
 }
 
 fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
-    // Refuse to follow existing symlinks to avoid overwriting arbitrary target files.
+    // Refuse to overwrite symlinks or non-regular files (FIFOs, sockets, device nodes, dirs).
     let existing_perms = match fs::symlink_metadata(dest) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(io::Error::new(
@@ -278,13 +300,19 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
                 format!("refusing to overwrite symlink '{}'", dest.display()),
             ));
         }
-        Ok(meta) if meta.is_file() => Some(meta.permissions()),
-        _ => None,
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite non-regular file '{}'", dest.display()),
+            ));
+        }
+        Ok(meta) => Some(meta.permissions()),
+        Err(_) => None,
     };
 
     #[cfg(unix)]
     let saved_xattrs = if existing_perms.is_some() {
-        read_user_xattrs(dest)
+        read_user_xattrs(dest)?
     } else {
         Vec::new()
     };
@@ -303,8 +331,9 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
         opts.write(true).create_new(true);
         #[cfg(unix)]
         if let Some(ref perms) = existing_perms {
-            // Apply target permissions at creation time to avoid a world-readable window.
-            opts.mode(perms.mode() & 0o777);
+            // Keep owner-write enabled while creating the temp file so `user.*` xattrs can be
+            // written before restoring the target's exact mode (e.g. `0o444`).
+            opts.mode((perms.mode() & 0o777) | 0o200);
         } else {
             // New files respect process umask (standard 0o666 creation mode).
             opts.mode(0o666);
@@ -319,6 +348,17 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     let write_res = (|| -> io::Result<()> {
         tmp_file.write_all(bytes)?;
         tmp_file.flush()?;
+        #[cfg(unix)]
+        if !saved_xattrs.is_empty() {
+            // Setting `user.*` xattrs on Linux requires owner-write on the actual temp inode for
+            // non-root. Inspect `tmp_file`'s real mode (not `existing_perms`) so restrictive
+            // process umasks such as `0o222` or `0o777` cannot silently strip `0o200`.
+            let tmp_mode = tmp_file.metadata()?.permissions().mode() & 0o777;
+            if (tmp_mode & 0o200) == 0 {
+                tmp_file.set_permissions(fs::Permissions::from_mode(tmp_mode | 0o200))?;
+            }
+            apply_user_xattrs(&tmp_file, &saved_xattrs);
+        }
         if let Some(perms) = existing_perms {
             #[cfg(unix)]
             {
@@ -329,10 +369,6 @@ fn write_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
             {
                 tmp_file.set_permissions(perms)?;
             }
-        }
-        #[cfg(unix)]
-        if !saved_xattrs.is_empty() {
-            apply_user_xattrs(&tmp_file, &saved_xattrs);
         }
         tmp_file.sync_all()?;
         Ok(())
@@ -404,14 +440,20 @@ fn process_single(
         None => is_stdin,
     };
 
-    // Refuse symlink destinations up front — before reading/optimizing and regardless of
-    // whether `skip_if_larger` would later short-circuit writing.
+    // Refuse symlink and non-regular destinations up front — before reading/optimizing and
+    // regardless of whether `skip_if_larger` would later short-circuit writing.
     if !write_to_stdout {
         let dest = output_path.unwrap_or(input_path);
-        if let Ok(meta) = fs::symlink_metadata(dest)
-            && meta.file_type().is_symlink()
-        {
-            return Err(format!("refusing to overwrite symlink '{}'", dest.display()));
+        if let Ok(meta) = fs::symlink_metadata(dest) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to overwrite symlink '{}'", dest.display()));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite non-regular file '{}'",
+                    dest.display()
+                ));
+            }
         }
     }
 

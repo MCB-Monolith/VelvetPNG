@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-27
+
+### Fixed
+- **MSRV 1.85 compatibility:** Replaced `let_chains` expressions (`if let ... && ...`, stabilized in Rust 1.88) in `src/main.rs` with nested `if` blocks so `rust-version = "1.85"` builds cleanly under default (`cli`) features.
+- **Read-only (`0o444`) and restrictive-`umask` (`0o222`/`0o777`) xattr preservation:** `write_file_atomic` now creates temp files with owner-write enabled, checks the **temp file's** actual mode via `tmp_file.metadata()` (propagating `set_permissions` errors), applies `user.*` xattrs before restoring exact target permission bits, and warns on `PermissionDenied` from `set_xattr`.
+- **Non-regular destination guard & cross-Unix `xattr` TOCTOU fix:** `process_single` and `write_file_atomic` now refuse to overwrite existing non-regular files (FIFOs, sockets, device nodes, directories) in addition to symlinks, and `read_user_xattrs` opens the destination via `O_NOFOLLOW | O_NONBLOCK` (`libc` under Unix-only `cli`) and reads xattrs directly from the verified regular-file descriptor (`FileExt::list_xattr` / `get_xattr`).
+- **`metadata::strip_non_color_chunks` hardening:** Added 13-byte `IHDR` validation, `acTL` (APNG) rejection, unknown critical chunk rejection, and replaced the per-chunk `Vec<ChunkSpan>` buffer with a streaming 3-pass scan (zero per-chunk heap amplification against zero-length chunk floods).
+- **`OptimizationReport` consistency:** When `!keep_metadata && skip_if_larger && !stripped_any`, populate the attempted pass diagnostics alongside `skipped_larger = true` to match `OptimizationReport` docs.
+
+### Changed
+- Expanded `eval_suite` and `README.md` zone-split table to three zones (`Detail < 0.7`, `Transition 0.7..0.99`, `Smooth >= 0.99`), exposing partial protection across textured mid-zones (e.g., `microtexture_pores`: `5.0% / 73.3% / 21.7%`).
+- Updated `README.md` `cli` feature summary to note Unix-only `xattr`, and documented `strip_non_color_chunks` post-`IDAT` color-chunk drop and full-slice scan semantics.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

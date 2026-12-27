@@ -105,55 +105,73 @@ fn max_row_bias_and_jump(orig: &[u8], opt: &[u8], w: usize, h: usize, ch: usize)
     (max_row_bias, max_jump)
 }
 
+#[derive(Default)]
+struct ZoneAcc {
+    px: usize,
+    ch: usize,
+    err_sum: u64,
+    exact: usize,
+    max_e: u8,
+}
+
+impl ZoneAcc {
+    fn push(&mut self, ae: u8) {
+        self.ch += 1;
+        self.err_sum += ae as u64;
+        if ae == 0 {
+            self.exact += 1;
+        }
+        if ae > self.max_e {
+            self.max_e = ae;
+        }
+    }
+
+    fn mae(&self) -> f64 {
+        if self.ch > 0 {
+            self.err_sum as f64 / self.ch as f64
+        } else {
+            0.0
+        }
+    }
+
+    fn exact_pct(&self) -> f64 {
+        if self.ch > 0 {
+            100.0 * self.exact as f64 / self.ch as f64
+        } else {
+            0.0
+        }
+    }
+}
+
 fn zone_split_stats(
     orig: &[u8],
     opt: &[u8],
     w: u32,
     h: u32,
     layout: PixelLayout,
-) -> (f64, f64, f64, u8, f64, f64, u8) {
+) -> (ZoneAcc, ZoneAcc, ZoneAcc) {
     let mask = velvetpng::mask::compute_visual_mask(orig, w, h, layout);
     let bpp = layout.channels();
-    let (mut d_px, mut d_ch, mut d_err, mut d_exact, mut d_max) = (0usize, 0usize, 0u64, 0usize, 0u8);
-    let (mut s_ch, mut s_err, mut s_exact, mut s_max) = (0usize, 0u64, 0usize, 0u8);
-    let total_px = (w as usize) * (h as usize);
+    let (mut det, mut trn, mut smt) = (ZoneAcc::default(), ZoneAcc::default(), ZoneAcc::default());
     for y in 0..h as usize {
         for x in 0..w as usize {
-            let is_detail = mask.at(x, y) < 0.7;
+            let m = mask.at(x, y);
+            let zone = if m < 0.7 {
+                &mut det
+            } else if m < 0.99 {
+                &mut trn
+            } else {
+                &mut smt
+            };
+            zone.px += 1;
             let base = (y * w as usize + x) * bpp;
-            if is_detail {
-                d_px += 1;
-            }
             for c in 0..bpp {
                 let ae = (orig[base + c] as i32 - opt[base + c] as i32).unsigned_abs() as u8;
-                if is_detail {
-                    d_ch += 1;
-                    d_err += ae as u64;
-                    if ae == 0 {
-                        d_exact += 1;
-                    }
-                    if ae > d_max {
-                        d_max = ae;
-                    }
-                } else {
-                    s_ch += 1;
-                    s_err += ae as u64;
-                    if ae == 0 {
-                        s_exact += 1;
-                    }
-                    if ae > s_max {
-                        s_max = ae;
-                    }
-                }
+                zone.push(ae);
             }
         }
     }
-    let det_pct = if total_px > 0 { 100.0 * d_px as f64 / total_px as f64 } else { 0.0 };
-    let det_mae = if d_ch > 0 { d_err as f64 / d_ch as f64 } else { 0.0 };
-    let det_exact = if d_ch > 0 { 100.0 * d_exact as f64 / d_ch as f64 } else { 0.0 };
-    let sm_mae = if s_ch > 0 { s_err as f64 / s_ch as f64 } else { 0.0 };
-    let sm_exact = if s_ch > 0 { 100.0 * s_exact as f64 / s_ch as f64 } else { 0.0 };
-    (det_pct, det_mae, det_exact, d_max, sm_mae, sm_exact, s_max)
+    (det, trn, smt)
 }
 
 fn estimate_subpixel_shift(orig: &[u8], opt: &[u8], w: usize, h: usize, bpp: usize) -> (f64, f64) {
@@ -321,12 +339,12 @@ fn main() {
         println!();
     }
 
-    println!("=== Zone-Split Quality (Detail: mask < 0.7, Smooth: mask >= 0.7) ===");
+    println!("=== Zone-Split Quality (Detail: mask < 0.7, Mid: 0.7..0.99, Smooth: mask >= 0.99) ===");
     println!(
-        "{:<21} {:<8} {:>6} {:>7} {:>9} {:>6} {:>7} {:>9} {:>6}",
-        "Image", "Preset", "Det%", "DetMAE", "DetExact%", "DetMax", "SmMAE", "SmExact%", "SmMax"
+        "{:<21} {:<8} {:>6} {:>6} {:>6} {:>7} {:>6} {:>7} {:>6} {:>7} {:>6}",
+        "Image", "Preset", "Det%", "Mid%", "Sm%", "DetMAE", "DetEx%", "MidMAE", "MidEx%", "SmMAE", "SmEx%"
     );
-    println!("{}", "-".repeat(86));
+    println!("{}", "-".repeat(102));
     for img in &corpus {
         if !matches!(
             img.name,
@@ -343,6 +361,7 @@ fn main() {
             common::encode_reference_png(&img.pixels, img.width, img.height, img.color_type);
         let mut ref_pixels = img.pixels.clone();
         clear_hidden_alpha_pixels(&mut ref_pixels, orig_layout);
+        let total_px = (img.width as usize) * (img.height as usize);
         for (pname, preset) in presets {
             if preset == Preset::Lossless {
                 continue;
@@ -352,11 +371,21 @@ fn main() {
             let (opt_png, _) = optimize_png_bytes(&base_png, &cfg).expect("optimize");
             let decoded = decode_png(&opt_png, &OptimizeConfig::default()).expect("decode");
             let opt_expanded = expand_to_layout(&decoded.pixels, decoded.layout, orig_layout);
-            let (det_pct, det_mae, det_exact, det_max, sm_mae, sm_exact, sm_max) =
+            let (det, trn, smt) =
                 zone_split_stats(&ref_pixels, &opt_expanded, img.width, img.height, orig_layout);
             println!(
-                "{:<21} {:<8} {:>5.1}% {:>7.3} {:>8.1}% {:>6} {:>7.3} {:>8.1}% {:>6}",
-                img.name, pname, det_pct, det_mae, det_exact, det_max, sm_mae, sm_exact, sm_max
+                "{:<21} {:<8} {:>5.1}% {:>5.1}% {:>5.1}% {:>7.3} {:>5.1}% {:>7.3} {:>5.1}% {:>7.3} {:>5.1}%",
+                img.name,
+                pname,
+                100.0 * det.px as f64 / total_px as f64,
+                100.0 * trn.px as f64 / total_px as f64,
+                100.0 * smt.px as f64 / total_px as f64,
+                det.mae(),
+                det.exact_pct(),
+                trn.mae(),
+                trn.exact_pct(),
+                smt.mae(),
+                smt.exact_pct(),
             );
         }
         println!();

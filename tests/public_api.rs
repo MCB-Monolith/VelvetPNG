@@ -283,10 +283,36 @@ fn optimize_png_bytes_strip_never_leaks_metadata_under_skip_if_larger() {
     assert!(!parsed.contains(b"sRGB"), "sRGB must be dropped when iCCP is present");
     assert!(parsed.contains(b"iCCP"), "compatible iCCP color chunk must be kept");
 
-    // Case 2: Already-stripped input with no shrink -> returns verbatim with skipped_larger = true.
+    // Case 2: Already-stripped input with no shrink -> returns verbatim with skipped_larger = true
+    // and populated attempted-pass diagnostics (matching `OptimizationReport` docs).
     let (out2, report2) = optimize_png_bytes(&out, &cfg).expect("already stripped");
     assert!(report2.skipped_larger);
     assert_eq!(out2, out);
+    assert!(report2.filter_counts.iter().sum::<u32>() > 0);
+
+    // Direct `strip_non_color_chunks` rejects invalid IHDR length, APNG `acTL`, and unknown critical chunks.
+    let make_chunk = |ct: &[u8; 4], data: &[u8]| -> Vec<u8> {
+        let mut c = Vec::with_capacity(12 + data.len());
+        c.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        c.extend_from_slice(ct);
+        c.extend_from_slice(data);
+        let mut h = crc32fast::Hasher::new();
+        h.update(ct);
+        h.update(data);
+        c.extend_from_slice(&h.finalize().to_be_bytes());
+        c
+    };
+    let mut bad_ihdr = Vec::from(&velvetpng::metadata::PNG_SIGNATURE[..]);
+    bad_ihdr.extend_from_slice(&make_chunk(b"IHDR", &[0; 12]));
+    bad_ihdr.extend_from_slice(&make_chunk(b"IDAT", &[0]));
+    bad_ihdr.extend_from_slice(&make_chunk(b"IEND", &[]));
+    assert!(velvetpng::metadata::strip_non_color_chunks(&bad_ihdr).is_err());
+
+    let with_actl = inject(&base, &[(b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0])]);
+    assert!(velvetpng::metadata::strip_non_color_chunks(&with_actl).is_err());
+
+    let with_unknown_crit = inject(&base, &[(b"ABcd", &[1, 2, 3])]);
+    assert!(velvetpng::metadata::strip_non_color_chunks(&with_unknown_crit).is_err());
 
     // Case 3: Input has large tEXt so lossy re-encode < input, yet lossy re-encode >= stripped_orig.
     // Must prefer the strictly smaller lossless stripped original (no unnecessary pixel damage).

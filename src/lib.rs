@@ -195,15 +195,29 @@ fn optimize_png_bytes_internal<F: FnMut(u32, u32)>(
         let (stripped_orig, stripped_any) = metadata::strip_non_color_chunks(input)?;
         if encoded.len() >= stripped_orig.len() {
             let len = stripped_orig.len();
-            (
-                stripped_orig,
-                len,
-                !stripped_any,
-                decoded.layout,
-                [0u32; 5],
-                0usize,
-                0.0f64,
-            )
+            if stripped_any {
+                (
+                    stripped_orig,
+                    len,
+                    false,
+                    decoded.layout,
+                    [0u32; 5],
+                    0usize,
+                    0.0f64,
+                )
+            } else {
+                // No chunks were stripped: report attempted optimization diagnostics verbatim
+                // so `skipped_larger = true` matches `OptimizationReport` documentation.
+                (
+                    stripped_orig,
+                    len,
+                    true,
+                    output_layout,
+                    filter_counts,
+                    unique_filtered_symbols,
+                    zero_residual_pct,
+                )
+            }
         } else {
             let len = encoded.len();
             (
