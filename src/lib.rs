@@ -340,6 +340,59 @@ pub fn optimize_raw_pixels_with_metadata(
     )
 }
 
+/// Stage reported by [`optimize_raw_pixels_with_stage_progress`] and
+/// [`optimize_raw_pixels_with_metadata_and_stage_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgressStage {
+    /// Scanline filtering and perceptual shaping (`done` rows of `total` rows).
+    Filter,
+    /// Lossless zlib/DEFLATE stream compression (`done` bytes of `total` bytes).
+    Deflate,
+}
+
+/// Optimize a raw 8-bit pixel buffer with metadata embedding and stage-aware progress callbacks.
+pub fn optimize_raw_pixels_with_metadata_and_stage_progress<F: FnMut(ProgressStage, usize, usize)>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    metadata: &PreservedChunks,
+    progress: F,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal_staged(
+        pixels,
+        width,
+        height,
+        layout,
+        config,
+        Some(metadata),
+        true,
+        progress,
+    )
+}
+
+/// Optimize a raw 8-bit pixel buffer with stage-aware progress callbacks (`Filter` + `Deflate`).
+pub fn optimize_raw_pixels_with_stage_progress<F: FnMut(ProgressStage, usize, usize)>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    progress: F,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal_staged(
+        pixels,
+        width,
+        height,
+        layout,
+        config,
+        None,
+        true,
+        progress,
+    )
+}
+
 /// Optimize a raw 8-bit pixel buffer with metadata embedding and scanline progress `(done, total)`.
 pub fn optimize_raw_pixels_with_metadata_and_progress<F: FnMut(u32, u32)>(
     pixels: &[u8],
@@ -385,6 +438,33 @@ pub fn optimize_raw_pixels_sequential_with_metadata(
 
 #[allow(clippy::too_many_arguments)]
 fn optimize_raw_pixels_internal<F: FnMut(u32, u32)>(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    config: &OptimizeConfig,
+    metadata_chunks: Option<&PreservedChunks>,
+    allow_parallel: bool,
+    mut progress: F,
+) -> Result<(Vec<u8>, OptimizationReport), Error> {
+    optimize_raw_pixels_internal_staged(
+        pixels,
+        width,
+        height,
+        layout,
+        config,
+        metadata_chunks,
+        allow_parallel,
+        |stage, done, total| {
+            if stage == ProgressStage::Filter {
+                progress(done as u32, total as u32);
+            }
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_raw_pixels_internal_staged<F: FnMut(ProgressStage, usize, usize)>(
     pixels: &[u8],
     width: u32,
     height: u32,
@@ -463,7 +543,7 @@ fn optimize_raw_pixels_internal<F: FnMut(u32, u32)>(
         output_layout,
         config.quality,
         allow_parallel,
-        &mut progress,
+        &mut |done, total| progress(ProgressStage::Filter, done as usize, total as usize),
     );
     drop(owned_compact);
     drop(working);
@@ -481,7 +561,7 @@ fn optimize_raw_pixels_internal<F: FnMut(u32, u32)>(
     let (unique_filtered_symbols, zero_residual_pct) =
         analyze_filtered_stream(&filtered, row_bytes, height as usize);
 
-    let encoded = codec::encode_png_from_filtered(
+    let encoded = codec::encode_png_from_filtered_with_progress(
         width,
         height,
         output_layout,
@@ -489,6 +569,7 @@ fn optimize_raw_pixels_internal<F: FnMut(u32, u32)>(
         &before_idat,
         &after_idat,
         config.compression_level,
+        |done, total| progress(ProgressStage::Deflate, done, total),
     )?;
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

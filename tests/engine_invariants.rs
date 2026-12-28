@@ -518,7 +518,7 @@ fn velvet_avg_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
         "Balanced subpixel shift too large on vignette: ({bsx:+.3}, {bsy:+.3}) px"
     );
     assert!(
-        csx.abs() < 0.60 && csy.abs() < 0.60,
+        csx.abs() < 0.55 && csy.abs() < 0.55,
         "Compact subpixel shift too large on vignette: ({csx:+.3}, {csy:+.3}) px"
     );
 
@@ -669,7 +669,10 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
             if dr != adr || dg != adg || db != adb {
                 rgb_diff_count += 1;
             }
-            if mask.at(x, y) >= 0.70 {
+            let luma = 0.299 * rgba[i] as f32
+                + 0.587 * rgba[i + 1] as f32
+                + 0.114 * rgba[i + 2] as f32;
+            if mask.at(x, y) >= 0.95 && luma >= 90.0 {
                 coupled_zone_pixels += 1;
                 if dr == dg && dg == db {
                     identical_rgb_step_count += 1;
@@ -744,4 +747,179 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
         chrom_nz_total > 1000 && (chrom_nz_identical as f64 / chrom_nz_total as f64) < 0.25,
         "opposite-slope chromatic residuals must stay uncoupled, got {chrom_nz_identical}/{chrom_nz_total}"
     );
+}
+
+#[test]
+fn velvet_avg_shadow_gate_and_phase_shifted_ign_avoid_white_dot_coupling() {
+    // 1. Neutral dark smooth ramp (R == G == B, Y ~ 15..40): tests BOTH `luma <= 50` gate
+    //    AND genuine 120°-phase-separated IGN decorrelation (monochrome IGN fails this test!).
+    let (w, h) = (128u32, 128u32);
+    let mut dark_neutral = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let base = (15.0 + 25.0 * ((x + y) as f64 / (w + h - 2) as f64)).round() as u8;
+            dark_neutral.extend_from_slice(&[base, base, base]);
+        }
+    }
+    let mask = velvetpng::mask::VisualMask {
+        width: w,
+        height: h,
+        tolerance_scale: vec![1.0; (w * h) as usize],
+    };
+    let cmp = optimize_pixels_lossy(
+        &dark_neutral,
+        w,
+        h,
+        PixelLayout::Rgb8,
+        Preset::Compact.quality(),
+        &mask,
+        &mut |_, _| {},
+    );
+    let stride = w as usize * 3 + 1;
+    let mut nz_total = 0usize;
+    let mut nz_eq = 0usize;
+    for y in 1..h as usize {
+        for x in 1..w as usize {
+            let off = y * stride + 1 + x * 3;
+            let (r0, r1, r2) = (cmp.filtered[off], cmp.filtered[off + 1], cmp.filtered[off + 2]);
+            if r0 != 0 || r1 != 0 || r2 != 0 {
+                nz_total += 1;
+                if r0 == r1 && r1 == r2 {
+                    nz_eq += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        nz_total > 500 && (nz_eq as f64 / nz_total as f64) < 0.30,
+        "neutral deep shadow must remain uncoupled with decorrelated RGB residuals, got {nz_eq}/{nz_total}"
+    );
+
+    // 2. Dark-vs-bright RGB alpha-independence under identical VisualMask: uses `[0,0,0]`
+    //    (`weber = 0.60`, `shadow_fade = 0.0`) vs `[200,200,200]` (`1.0`, `1.0`) with alpha steps
+    //    that hit `|a - pred| == 3` and `>= 5` so both `weber_only` (`aq 1.80 vs 2.00`) and
+    //    `fade_only` (`n = 0 vs ±0.125`) leaks change alpha pixels.
+    let mut dark_rgba = Vec::with_capacity((w * h * 4) as usize);
+    let mut bright_rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let phase = (x * 5 + y * 3) % 40;
+            let tri = if phase < 20 { phase } else { 40 - phase };
+            let a = (60 + tri * 7).clamp(1, 254) as u8;
+            dark_rgba.extend_from_slice(&[0, 0, 0, a]);
+            bright_rgba.extend_from_slice(&[200, 200, 200, a]);
+        }
+    }
+    let out_dark = optimize_pixels_lossy(
+        &dark_rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Archival.quality(),
+        &mask,
+        &mut |_, _| {},
+    );
+    let out_bright = optimize_pixels_lossy(
+        &bright_rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Archival.quality(),
+        &mask,
+        &mut |_, _| {},
+    );
+    let mut large_alpha_residuals = 0usize;
+    for y in 1..h as usize {
+        for x in 1..w as usize {
+            let off = y * (w as usize * 4 + 1) + 1 + x * 4 + 3;
+            let ra = out_dark.filtered[off] as i8;
+            if ra.unsigned_abs() >= 5 {
+                large_alpha_residuals += 1;
+            }
+            let i = (y * w as usize + x) * 4 + 3;
+            assert_eq!(
+                out_dark.reconstructed[i], out_bright.reconstructed[i],
+                "RGB luma leaked into alpha at ({x},{y})"
+            );
+        }
+    }
+    assert!(
+        large_alpha_residuals > 1000,
+        "alpha pattern must exercise |r| >= 5 to catch Weber scaling leaks, got {large_alpha_residuals}"
+    );
+}
+
+#[test]
+fn stage_progress_reports_filter_and_deflate_completion() {
+    let (w, h) = (192u32, 160u32);
+    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgb.push(((x * 3 + y) % 256) as u8);
+            rgb.push(((y * 5 + x) % 256) as u8);
+            rgb.push(((x ^ y) * 3 % 256) as u8);
+        }
+    }
+    let cfg = OptimizeConfig::from_preset(Preset::Compact);
+    let check_staged = |with_meta: bool| {
+        let mut saw_deflate = false;
+        let mut saw_intermediate_deflate = false;
+        let mut last_filter_done = 0usize;
+        let mut last_deflate_done = 0usize;
+        let mut filter_last = None;
+        let mut deflate_last = None;
+        let mut deflate_calls = 0usize;
+        let cb = |stage, done, total| {
+            assert!(done <= total, "progress done ({done}) exceeded total ({total})");
+            match stage {
+                velvetpng::ProgressStage::Filter => {
+                    assert!(!saw_deflate, "Filter callback fired after Deflate began");
+                    assert!(done >= last_filter_done, "Filter progress regressed");
+                    last_filter_done = done;
+                    filter_last = Some((done, total));
+                }
+                velvetpng::ProgressStage::Deflate => {
+                    saw_deflate = true;
+                    assert!(done >= last_deflate_done, "Deflate progress regressed");
+                    if done < total {
+                        saw_intermediate_deflate = true;
+                    }
+                    last_deflate_done = done;
+                    deflate_calls += 1;
+                    deflate_last = Some((done, total));
+                }
+            }
+        };
+        if with_meta {
+            let meta = velvetpng::PreservedChunks::default();
+            velvetpng::optimize_raw_pixels_with_metadata_and_stage_progress(
+                &rgb,
+                w,
+                h,
+                PixelLayout::Rgb8,
+                &cfg,
+                &meta,
+                cb,
+            )
+            .unwrap();
+        } else {
+            velvetpng::optimize_raw_pixels_with_stage_progress(
+                &rgb,
+                w,
+                h,
+                PixelLayout::Rgb8,
+                &cfg,
+                cb,
+            )
+            .unwrap();
+        }
+        assert_eq!(filter_last, Some((h as usize, h as usize)));
+        assert!(deflate_calls >= 2, "expected chunked DEFLATE progress callbacks, got {deflate_calls}");
+        assert!(saw_intermediate_deflate, "expected at least one intermediate Deflate callback with done < total");
+        let (dd, dt) = deflate_last.expect("Deflate progress must fire");
+        assert_eq!(dd, dt);
+        assert!(dt > 0);
+    };
+    check_staged(false);
+    check_staged(true);
 }

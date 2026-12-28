@@ -12,17 +12,22 @@
 //! - Modulates quantization step `q`, deadzone `dz`, and 2D feedback gain continuously via a
 //!   single concave curve `ts = t^2` (`t = ((m - 0.15) / 0.85).clamp(0.0, 1.0)`) on top of
 //!   [`VisualMask`]'s S-curve (avoiding double-smoothstep flattening across textured mid-zones).
-//! - Applies monotonic monochrome Interleaved Gradient Noise (IGN) threshold modulation in smooth
-//!   regions to dissolve faint deadzone contour rings into fine neutral grain.
+//! - Applies 120°-phase-separated per-channel Interleaved Gradient Noise (IGN) threshold modulation
+//!   in smooth regions (`+0.0`, `+1/3`, `+2/3` on the outer fractional phase for R, G, and B) to
+//!   eliminate lockstep RGB luminance spikes while dissolving faint contour rings into fine grain.
+//! - Applies Weber-aware shadow protection (`wf = 0.60 + 0.40 * (luma / 55).clamp(0, 1)` scaling
+//!   `q` and `dz`, and fading dither linearly across `luma = 0..45`) so dark shadows do not suffer
+//!   high-contrast isolated single-pixel dots.
 //! - Uses symmetric zero-centered deadzone quantization (`|o - pred + noise + eff_sd * e_prev| <= dz -> 0`)
 //!   with monotonic mask-scaled 2D isotropic leaky error feedback (`eff_sd = sd_gain * ts^2`,
 //!   `0.5 * (acc_left + acc_up)` on `y >= 1`, 1D `acc_left` on `y == 0`) active for `q >= 26`
 //!   (`sd_gain > 0.0`), paired with a strict `max_e_clamp` to bound per-channel error.
 //! - Shares a single quantized RGB residual `quantize_deadzone(avg, q, dz)` (sign and magnitude)
-//!   in smooth/transition color zones (`m >= 0.70`, `q >= 26`) whenever the 3-channel L∞ deviation
-//!   from the mean stays within `couple_spread` (ramping from `0.0` at `q = 25` to
-//!   `CHROMA_COUPLE_SPREAD = 1.25` LSB at `Balanced`–`Max`, peak-to-peak up to `2.50` LSB).
-//!   Suppresses chromatic speckle while preserving `Archival` fidelity and keeping alpha independent.
+//!   with smooth luminance and mask spread-tolerance ramps (`((luma - 50) / 40).clamp(0, 1)` and
+//!   `((m - 0.70) / 0.25).clamp(0, 1)`, `q >= 26`) whenever the 3-channel L∞ deviation from the
+//!   mean stays within `local_couple` (up to `CHROMA_COUPLE_SPREAD = 1.25` LSB at `Balanced`–`Max`,
+//!   peak-to-peak up to `2.50` LSB). Suppresses chromatic speckle in bright/mid smooth gradients
+//!   without introducing white-dot luminance spikes in deep shadows, and keeps alpha strictly independent.
 //! - Pins `alpha == 0`, `alpha == 255`, RGB under `alpha == 0`, and opaque RGB pixels directly
 //!   adjacent (`left` or `up`) to `alpha == 0` so transparent cutout borders never quantize
 //!   against zeroed or hidden neighbor RGB values.
@@ -43,7 +48,7 @@ pub struct VelvetAvgParams {
     pub dz_smooth: f32,
     /// Zero-residual deadzone half-width on sharp edges/microtextures (`mask == 0.15`).
     pub dz_edge: f32,
-    /// Monochrome IGN dither amplitude (in LSB) scaled by the smooth mask factor.
+    /// IGN dither amplitude (in LSB) scaled by the smooth mask factor (and faded in deep shadows for color).
     pub dither_amp: f32,
     /// 2D isotropic leaky error-feedback gain (`0.0` disables feedback allocation/state).
     pub sd_gain: f32,
@@ -67,10 +72,19 @@ struct Knot {
 }
 
 const SD_DECAY: f32 = 0.75;
-/// Minimum [`VisualMask`] value where RGB pixels with small residual-space spread share one deadzone decision.
+/// Start of smooth [`VisualMask`] ramp where RGB chroma coupling fades in (`0.0` at `0.70`, `1.0` at `0.95`).
 const CHROMA_COUPLE_MIN_MASK: f32 = 0.70;
+const CHROMA_COUPLE_MASK_SPAN: f32 = 0.25;
+/// Start of smooth luminance ramp where RGB chroma coupling fades in (`0.0` at `Y <= 50`, `1.0` at `Y >= 90`).
+const CHROMA_COUPLE_MIN_LUMA: f32 = 50.0;
+const CHROMA_COUPLE_LUMA_SPAN: f32 = 40.0;
 /// Maximum deviation of any RGB residual from the 3-channel mean (in LSB) to couple rounding.
 const CHROMA_COUPLE_SPREAD: f32 = 1.25;
+/// Minimum Weber step/deadzone scale in deep shadows (`Y == 0`), ramping to `1.0` at `Y >= 55`.
+const WEBER_SHADOW_FLOOR: f32 = 0.60;
+const WEBER_SHADOW_KNEE: f32 = 55.0;
+/// Luminance range (`0..45`) over which dither amplitude fades in to keep deep shadows quiet.
+const SHADOW_DITHER_FADE: f32 = 45.0;
 
 const KNOTS: [Knot; 5] = [
     Knot {
@@ -109,12 +123,13 @@ const KNOTS: [Knot; 5] = [
         sd_cap: 3.0,
         max_err: 2.0,
     },
-    // Compact (q = 80): distinct step above Balanced (`q_smooth = 5.0`), clear of integer-3 resonance.
+    // Compact (q = 80): `q_smooth = 4.0` / `dz_smooth = 3.0` keeps step size tight against dark
+    // shadow dots while preserving clear progression above Balanced (`dz_smooth = 2.5 -> 3.0`).
     Knot {
         q: 80.0,
-        q_smooth: 5.0,
+        q_smooth: 4.0,
         q_edge: 2.0,
-        dz_smooth: 3.5,
+        dz_smooth: 3.0,
         dz_edge: 1.0,
         dither_amp: 0.70,
         sd_gain: 0.25,
@@ -167,11 +182,25 @@ impl VelvetAvgParams {
     }
 }
 
-/// Deterministic monochrome Interleaved Gradient Noise centered in `[-0.5, 0.5]`.
+/// Deterministic Interleaved Gradient Noise centered in `[-0.5, 0.5]`.
 #[inline]
 fn interleaved_gradient_noise(x: usize, y: usize) -> f32 {
     let v = 52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract();
     v.fract() - 0.5
+}
+
+/// 120°-phase-separated per-channel IGN on the outer fractional phase (`0`, `+1/3`, `+2/3`)
+/// so R, G, and B are negatively correlated (`-1/3`) and never peak simultaneously above `0.33`.
+#[inline]
+fn interleaved_gradient_noise_ch(x: usize, y: usize, ch: usize) -> f32 {
+    let v = 52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract();
+    let phase = match ch {
+        0 => 0.0,
+        1 => 1.0 / 3.0,
+        2 => 2.0 / 3.0,
+        _ => 0.0,
+    };
+    (v.fract() + phase).fract() - 0.5
 }
 
 /// Quantize a signed residual with a symmetric deadzone around `0`.
@@ -385,35 +414,57 @@ pub(crate) fn optimize_internal(
             // Single concave curve on top of VisualMask's S-curve (avoids double-smoothstep
             // collapsing the 0.70..0.99 transition band onto the smooth ceiling).
             let ts = t * t;
-            let q = params.q_edge + (params.q_smooth - params.q_edge) * ts;
-            let dz = params.dz_edge + (params.dz_smooth - params.dz_edge) * ts;
-            let noise = if params.dither_amp > 0.0 {
-                interleaved_gradient_noise(x, y) * params.dither_amp * ts
+            let base = x * bpp;
+            let q_base = params.q_edge + (params.q_smooth - params.q_edge) * ts;
+            let dz_base = params.dz_edge + (params.dz_smooth - params.dz_edge) * ts;
+            let dither_base = params.dither_amp * ts;
+            let base_mono_noise = if dither_base > 0.0 {
+                interleaved_gradient_noise(x, y) * dither_base
             } else {
                 0.0
             };
+            let luma = if bpp >= 3 {
+                0.299 * orig_row[base] as f32
+                    + 0.587 * orig_row[base + 1] as f32
+                    + 0.114 * orig_row[base + 2] as f32
+            } else {
+                orig_row[base] as f32
+            };
+            let weber = WEBER_SHADOW_FLOOR
+                + (1.0 - WEBER_SHADOW_FLOOR) * (luma / WEBER_SHADOW_KNEE).clamp(0.0, 1.0);
+            let q = q_base * weber;
+            let dz = dz_base * weber;
+            let shadow_fade = (luma / SHADOW_DITHER_FADE).clamp(0.0, 1.0);
+            let local_dither = dither_base * shadow_fade;
+            let mono_noise = base_mono_noise * shadow_fade;
             let eff_sd = params.sd_gain * ts * ts;
-            let base = x * bpp;
             let transparent = has_alpha && orig_row[base + alpha_ch] == 0;
             let borders_transparent = has_alpha
                 && !transparent
                 && ((x > 0 && orig_row[base - bpp + alpha_ch] == 0)
                     || orig_prev.is_some_and(|op| op[base + alpha_ch] == 0));
 
+            let local_couple = if use_sd && couple_spread > 0.0 && bpp >= 3 {
+                let luma_gate = ((luma - CHROMA_COUPLE_MIN_LUMA) / CHROMA_COUPLE_LUMA_SPAN)
+                    .clamp(0.0, 1.0);
+                let mask_gate = ((m - CHROMA_COUPLE_MIN_MASK) / CHROMA_COUPLE_MASK_SPAN)
+                    .clamp(0.0, 1.0);
+                couple_spread * luma_gate * mask_gate
+            } else {
+                0.0
+            };
+
             // Cache predictor and feedback values for RGB when evaluating chroma coupling so they
             // are not recomputed in the per-channel loop below.
             let mut cached_pred = [0i32; 3];
             let mut cached_eprev = [0.0f32; 3];
             let mut has_cache = false;
-            // Share one quantized RGB residual (sign and magnitude) in smooth/transition color
-            // zones when the L∞ deviation from the 3-channel mean stays within `couple_spread`.
-            let shared_rgb_r = if use_sd
-                && couple_spread > 0.0
-                && bpp >= 3
+            // Share one quantized RGB residual (sign and magnitude) in bright/mid smooth zones
+            // when the residual-space L∞ deviation from the 3-channel mean stays within `local_couple`.
+            let shared_rgb_r = if local_couple > 0.0
                 && x > 0
                 && !transparent
                 && !borders_transparent
-                && m >= CHROMA_COUPLE_MIN_MASK
             {
                 let mut xs = [0.0f32; 3];
                 for ch in 0..3 {
@@ -433,7 +484,7 @@ pub(crate) fn optimize_internal(
                     };
                     cached_pred[ch] = pred;
                     cached_eprev[ch] = e_prev;
-                    xs[ch] = (o - pred) as f32 + noise + eff_sd * e_prev;
+                    xs[ch] = (o - pred) as f32 + mono_noise + eff_sd * e_prev;
                 }
                 has_cache = true;
                 let avg = (xs[0] + xs[1] + xs[2]) * (1.0 / 3.0);
@@ -441,7 +492,7 @@ pub(crate) fn optimize_internal(
                     .abs()
                     .max((xs[1] - avg).abs())
                     .max((xs[2] - avg).abs());
-                if spread <= couple_spread {
+                if spread <= local_couple {
                     Some(quantize_deadzone(avg, q, dz))
                 } else {
                     None
@@ -481,9 +532,14 @@ pub(crate) fn optimize_internal(
                     if o == 0 || o == 255 {
                         (o, false)
                     } else {
-                        let aq = q.min(2.0);
-                        let adz = dz.min(0.5);
-                        let r_raw = quantize_deadzone((o - pred) as f32 + noise * 0.5, aq, adz);
+                        // Use un-Weber-scaled base parameters so RGB luminance never alters alpha.
+                        let aq = q_base.min(2.0);
+                        let adz = dz_base.min(0.5);
+                        let r_raw = quantize_deadzone(
+                            (o - pred) as f32 + base_mono_noise * 0.5,
+                            aq,
+                            adz,
+                        );
                         ((pred + r_raw).clamp(1, 254), false)
                     }
                 } else {
@@ -500,11 +556,18 @@ pub(crate) fn optimize_internal(
                     };
                     let r_raw = match shared_rgb_r {
                         Some(sr) => sr,
-                        None => quantize_deadzone(
-                            (o - pred) as f32 + noise + eff_sd * e_prev,
-                            q,
-                            dz,
-                        ),
+                        None => {
+                            let ch_noise = if local_dither > 0.0 {
+                                interleaved_gradient_noise_ch(x, y, ch) * local_dither
+                            } else {
+                                0.0
+                            };
+                            quantize_deadzone(
+                                (o - pred) as f32 + ch_noise + eff_sd * e_prev,
+                                q,
+                                dz,
+                            )
+                        }
                     };
                     let mut cand = (pred + r_raw).clamp(0, 255);
                     if use_sd {

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-28
+
+### Fixed
+- **Deep-shadow white-dot regression from lockstep chroma coupling:** Eliminated isolated luminance spikes in smooth dark shadows by combining four mechanisms in `src/engine/velvet_avg.rs`:
+  - Smooth luminance (`(luma - 50) / 40`) and mask (`(m - 0.70) / 0.25`) spread-tolerance ramps on `local_couple` (removing both the hard `m == 0.70` gate and lockstep `(R=G=B)` coupling in deep shadows `Y <= 50`).
+  - 120°-phase-separated per-channel IGN (`+0`, `+1/3`, `+2/3` on the outer fractional phase for R, G, and B; pairwise correlation `-1/3`, zero simultaneous peaks `> 0.33`) so uncoupled channels cannot spike in lockstep on the same dark pixel.
+  - Weber-aware shadow protection (`0.60 + 0.40 * (luma / 55).clamp(0, 1)` scaling `q` and `dz`, plus linear dither amplitude fade across `luma = 0..45`), leaving alpha on un-Weber-scaled base parameters so RGB luminance never leaks into alpha.
+  - Tightened `Compact` (`q = 80`) knot to `q_smooth = 4.0`, `dz_smooth = 3.0` (down from `5.0`, `3.5`), lifting `studio_vignette_1080p` `Compact` PSNR `44.13 -> 45.72 dB` and cutting shift `(+0.524, +0.564) -> (+0.299, +0.406) px` (`MaxJ 6 -> 5`) and `portrait_skin_grain` `Compact` PSNR `43.93 -> 44.95 dB` at moderate size trade-off (`studio_vignette_1080p`: `116 KB -> 146 KB`, `52.1%` savings; `microtexture_pores`: `42.1 KB -> 48.0 KB`).
+
+### Added
+- **Chunked DEFLATE progress API:** Added `codec::encode_png_from_filtered_with_progress`, `ProgressStage` (`Filter` / `Deflate`), `optimize_raw_pixels_with_stage_progress`, and `optimize_raw_pixels_with_metadata_and_stage_progress` (64 KiB `ZlibEncoder` write chunks) so GUI callers can display continuous progress during slow high-level DEFLATE encodes. Existing API signatures remain unchanged.
+
 ## [0.3.0] - 2026-12-28
 
 ### Changed

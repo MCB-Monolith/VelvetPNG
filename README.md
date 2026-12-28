@@ -14,9 +14,10 @@ Dual-licensed under `MIT OR Apache-2.0`.
 - **Lossless 1D Row Bypass**: On `y >= 1`, skips lossy quantization and emits exact `Up` when `orig_row == prev_row` (`100%` zero residuals, no redundant row copy). When `orig_row` is horizontally constant (`orig_row[bpp..] == orig_row[..row_bytes - bpp]`), emits exact `Paeth` (column-0 vertical delta + zeros) if `prev_row` is also horizontally constant, or falls back to exact `Sub` (column-0 raw pixel + zeros) when `prev_row` varies horizontally. This keeps 1D vertical gradients, letterbox bars, and flat cutout rows bit-exact (`PSNR = inf`, zero bias) without inflating under `Average`.
 - **Degenerate Width Handling**: When `width <= 1`, every pixel has `x == 0`, so `VelvetAvg` delegates directly to lossless adaptive filtering (`Up` on `y >= 1`) instead of `Average` with virtual `a = 0`.
 - **Alpha-Aware Perceptual Visual Mask (`src/mask.rs`)**: Computes Sobel gradient magnitude, 4-neighbor Laplacian detail energy, opponent chroma gradients, and alpha-boundary gradients with 3×3 max dilation in bounded horizontal strips (`STRIP_ROWS = 64`) with reusable per-worker row scratch buffers. Applies a single concave curve `ts = t^2` (`t = ((m - 0.15) / 0.85).clamp(0.0, 1.0)`) on top of `VisualMask`'s S-curve (avoiding double-smoothstep flattening across textured mid-zones) so sharp edges, hair, eyelashes, pores, and catchlights stay tightly bounded while smooth bokeh and skin receive stronger compression.
-- **Monochrome IGN Micro-Grain Dithering**: Applies deterministic monochrome Interleaved Gradient Noise threshold modulation (strictly monotonic `dither_amp` across `quality = 1..=100`, scaled by `ts`) to break up deadzone contour transitions in smooth regions into fine neutral grain.
+- **120°-Phase-Separated IGN Micro-Grain Dithering**: Applies deterministic per-channel Interleaved Gradient Noise (`+0`, `+1/3`, `+2/3` on the outer fractional phase for R, G, and B; pairwise correlation `-1/3`, zero simultaneous peaks `> 0.33`) scaled by `ts` and faded linearly across `luma = 0..45` to break up deadzone contour transitions in smooth regions without firing all three RGB channels in lockstep on the same dark pixel.
+- **Weber-Aware Shadow Protection**: Gently scales quantization step `q` and deadzone `dz` down in dark shadows (`0.60 + 0.40 * (luma / 55).clamp(0, 1)`) so isolated quantized steps do not pop as high-contrast dots against deep shadows.
 - **Symmetric Zero-Centered Deadzone Quantization + Mask-Scaled 2D Feedback**: Quantizes residuals symmetrically around `0` (`|o - pred + noise + eff_sd * e_prev| <= dz -> 0`, larger values snapped continuously to `step.max(1.0)` with no global bias offset). Because `sd_gain` interpolates from `0.0` at `q = 25` to `0.25` at `q = 50`, feedback activates for **`q >= 26`** (`eff_sd = sd_gain * ts^2`, `0.5 * (acc_left + acc_up)` on `y >= 1`, 1D horizontal `acc_left` on `y == 0`, `SD_DECAY = 0.75`, loop DC gain `<= 1.00` in smooth zones and tapering to `0.0` on edges, zero extra allocation when `sd_gain == 0.0`). Inside the `use_sd` path, `max_e_clamp = (max_err - 1e-4).ceil()` bounds worst-case error (`<= 2` through `q = 50`, `<= 3` through `q = 80`, `<= 4` through `q = 100`). Accumulators reset to `0.0` at `x == 0`, transparent pixels, cutout-border RGB, alpha channels, and bypass rows.
-- **Chroma-Coupled Smooth-Zone Rounding**: For non-grayscale pixels in smooth/transition zones (`m >= 0.70`, `q >= 26`, `x > 0`, excluding transparent and cutout-border pixels), computes the 3-channel mean residual and shares one quantized RGB residual (sign and magnitude) across `R`, `G`, and `B` whenever their L∞ deviation from the mean stays within `couple_spread = 1.25 * (sd_gain / 0.25).clamp(0.0, 1.0)` (ramps smoothly from `0.0` at `Archival` to `1.25` LSB at `Balanced`–`Max`, up to `2.50` LSB peak-to-peak; note the hard gate at `m == 0.70`). This cuts chromatic speckle on neutral gradients and improves compression while keeping `Archival` fidelity intact and leaving alpha strictly independent.
+- **Smooth Chroma-Coupled Rounding**: For 3/4-channel pixels (`bpp >= 3`, `q >= 26`, `x > 0`, excluding transparent and cutout-border pixels), smoothly ramps the residual-space spread tolerance across both luminance (`(luma - 50) / 40`) and mask (`(m - 0.70) / 0.25`), sharing one quantized RGB residual `quantize_deadzone(avg, q, dz)` (sign and magnitude) across `R`, `G`, and `B` whenever their residual-space L∞ deviation from the mean stays within `local_couple` (up to `1.25` LSB at `Balanced`–`Max`, `0.0` at `Archival` and in deep shadows `Y <= 50`). Cuts chromatic speckle in bright/mid smooth gradients without introducing white-dot luminance spikes in deep shadows, and leaves alpha strictly independent (using un-Weber-scaled base parameters).
 - **Alpha & Cutout-Boundary Protection**: Strictly pins `alpha == 0`, `alpha == 255`, RGB channels under `alpha == 0`, and non-transparent (`a > 0`) RGB pixels directly adjacent (`left` or `up`) to `alpha == 0` so transparent cutout borders never quantize against zeroed or hidden neighbor RGB values.
 - **Compression**: Compacts color layouts losslessly when exact and encodes with `flate2` (`zlib-rs`).
 
@@ -27,7 +28,7 @@ Dual-licensed under `MIT OR Apache-2.0`.
 | `lossless` | `0` | `0` (`PSNR = inf`) | Bit-exact layout compaction, metadata control, optimal adaptive filtering (preserves hidden RGB under `alpha == 0` unless explicitly cleared) |
 | `archival` | `25` | `<= 2` (`PSNR ~50 dB` on portraits) | Near-transparent archival photography & portraits (`sd_gain = 0.0`, no feedback/coupling) |
 | `balanced` | `50` | `<= 2` (`PSNR ~46–48 dB` on portraits) | Everyday photos and renders (`q_smooth = 4.0`, `dz_smooth = 2.5`, `dither_amp = 0.65`, `sd_gain = 0.25`, loop DC gain `1.00`, `couple_spread = 1.25`) |
-| `compact` | `80` | `<= 3` (`PSNR ~44–46.3 dB` on portraits) | Higher compression step above `balanced` (`q_smooth = 5.0`, `dz_smooth = 3.5`, `dither_amp = 0.70`, `sd_gain = 0.25`, loop DC gain `1.00`, `couple_spread = 1.25`) |
+| `compact` | `80` | `<= 3` (`PSNR ~45.0–47.1 dB` on portraits) | Higher compression step above `balanced` (`q_smooth = 4.0`, `dz_smooth = 3.0`, `dither_amp = 0.70`, `sd_gain = 0.25`, loop DC gain `1.00`, `couple_spread = 1.25`) |
 
 *(Note: continuous `quality` values interpolate piecewise-linearly between knots; `q = 100` uses `q_smooth = 6.0`, `dz_smooth = 4.5`, `dither_amp = 0.75`, `sd_gain = 0.25`, `sd_cap = 5.0`, and `MaxE <= 4`.)*
 
@@ -37,35 +38,35 @@ Measured in `--release` via `cargo run --release --example eval_suite` (`skip_if
 
 | Image | Preset | Orig (B) | Out (B) | Saved % | Time (ms) | Uniq Colors | PSNR (dB) | MSE | MaxE | Min/Max | Bias | MAE | SSIM | Oklab ΔE | Zero % |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
-| `portrait_skin_grain` (256×256) | Lossless | 83,022 | 81,558 | 1.8% | 8.32 | 4,380 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 16.7% |
-| `portrait_skin_grain` | Archival | 83,022 | 50,965 | 38.6% | 12.32 | 7,298 | 49.98 | 0.65 | 2 | -2/+2 | -0.003 | 0.652 | 0.9945 | 0.0025 | 45.7% |
-| `portrait_skin_grain` | Balanced | 83,022 | 38,088 | 54.1% | 10.73 | 6,593 | 46.21 | 1.55 | 2 | -2/+2 | -0.030 | 1.013 | 0.9808 | 0.0036 | 64.7% |
-| `portrait_skin_grain` | Compact | 83,022 | 28,774 | 65.3% | 11.72 | 7,809 | 43.93 | 2.63 | 3 | -3/+3 | -0.083 | 1.319 | 0.9672 | 0.0047 | 81.1% |
-| `hair_edges_bokeh` (256×256) | Lossless | 85,628 | 85,550 | 0.1% | 9.60 | 24,326 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 19.3% |
-| `hair_edges_bokeh` | Archival | 85,628 | 84,206 | 1.7% | 11.11 | 27,577 | 51.65 | 0.44 | 2 | -2/+2 | -0.002 | 0.444 | 0.9973 | 0.0018 | 44.5% |
-| `hair_edges_bokeh` | Balanced | 85,628 | 64,674 | 24.5% | 9.20 | 26,617 | 47.60 | 1.13 | 2 | -2/+2 | -0.052 | 0.811 | 0.9918 | 0.0033 | 56.9% |
-| `hair_edges_bokeh` | Compact | 85,628 | 57,107 | 33.3% | 8.29 | 25,046 | 46.27 | 1.54 | 3 | -3/+3 | -0.177 | 0.929 | 0.9898 | 0.0037 | 67.3% |
-| `microtexture_pores` (256×256) | Lossless | 81,165 | 80,672 | 0.6% | 7.37 | 664 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 12.4% |
-| `microtexture_pores` | Archival | 81,165 | 68,088 | 16.1% | 11.42 | 1,818 | 50.21 | 0.62 | 2 | -2/+2 | +0.002 | 0.615 | 0.9957 | 0.0024 | 32.2% |
-| `microtexture_pores` | Balanced | 81,165 | 46,432 | 42.8% | 10.38 | 1,911 | 46.70 | 1.39 | 2 | -2/+2 | -0.011 | 0.943 | 0.9869 | 0.0034 | 45.9% |
-| `microtexture_pores` | Compact | 81,165 | 42,135 | 48.1% | 9.86 | 2,497 | 44.45 | 2.34 | 3 | -3/+3 | -0.023 | 1.225 | 0.9773 | 0.0043 | 58.4% |
-| `alpha_cutout_feather` (256×256) | Lossless | 176,342 | 175,529 | 0.5% | 9.63 | 46,060 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 28.1% |
-| `alpha_cutout_feather` | Archival | 176,342 | 36,751 | 79.2% | 7.49 | 11,658 | 55.23 | 0.19 | 2 | -2/+2 | +0.000 | 0.195 | 0.9976 | 0.0010 | 77.6% |
-| `alpha_cutout_feather` | Balanced | 176,342 | 26,418 | 85.0% | 6.95 | 10,826 | 51.60 | 0.45 | 2 | -2/+2 | -0.009 | 0.316 | 0.9923 | 0.0015 | 83.5% |
-| `alpha_cutout_feather` | Compact | 176,342 | 21,811 | 87.6% | 6.36 | 11,058 | 49.78 | 0.68 | 3 | -3/+3 | -0.031 | 0.386 | 0.9880 | 0.0018 | 89.3% |
-| `grayscale_portrait` (256×256) | Lossless | 33,183 | 33,059 | 0.4% | 2.15 | 170 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 16.8% |
-| `grayscale_portrait` | Archival | 33,183 | 20,884 | 37.1% | 5.57 | 173 | 50.00 | 0.65 | 2 | -2/+2 | +0.002 | 0.649 | 0.9917 | 0.0021 | 45.8% |
-| `grayscale_portrait` | Balanced | 33,183 | 16,878 | 49.1% | 4.90 | 176 | 46.43 | 1.48 | 2 | -2/+2 | -0.016 | 0.989 | 0.9811 | 0.0033 | 67.0% |
-| `grayscale_portrait` | Compact | 33,183 | 13,008 | 60.8% | 4.30 | 175 | 44.05 | 2.56 | 3 | -3/+3 | -0.053 | 1.299 | 0.9674 | 0.0043 | 80.5% |
-| `solid_color` (128×128) | All 4 | 364 | 331 | 9.1% | 0.36–0.46 | 1 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 100.0% |
-| `edge_1x1` | All 4 | 69 | 69 | 0.0% | 0.01 | 1 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 0.0% |
-| `edge_1x64` | All 4 | 93 | 93 / 88 | 0.0% / 5.4% | 0.02–0.03 | 64 / 57 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 28.1–34.4% |
-| `edge_64x1` | Lossless–Cmp | 77 | 77–110 | 0.0% to -42.9% | 0.01–0.02 | 64–36 | inf–49.29 | 0.00–0.77 | 0–2 | -2/+1 | -0.438 to +0.055 | 0.000–0.438 | 1.0000–0.9998 | 0.0000–0.0030 | 39.1–56.2% |
-| `edge_17x13` | Arch / Bal / Cmp | 418 | 354 / 316 / 315 | 15.3 / 24.4 / 24.6% | 0.05–0.06 | 221–220 | 50.68 / 47.24 / 46.02 | 0.56–1.63 | 1 / 2 / 3 | -3/+3 | -0.207 to +0.077 | 0.557–0.988 | 0.9992–0.9976 | 0.0020–0.0035 | 12.4–26.8% |
+| `portrait_skin_grain` (256×256) | Lossless | 83,022 | 81,557 | 1.8% | 8.26 | 4,380 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 16.7% |
+| `portrait_skin_grain` | Archival | 83,022 | 51,286 | 38.2% | 13.96 | 7,376 | 49.98 | 0.65 | 2 | -2/+2 | -0.003 | 0.652 | 0.9945 | 0.0025 | 45.9% |
+| `portrait_skin_grain` | Balanced | 83,022 | 38,492 | 53.6% | 10.66 | 6,616 | 46.21 | 1.56 | 2 | -2/+2 | -0.023 | 1.013 | 0.9808 | 0.0036 | 64.8% |
+| `portrait_skin_grain` | Compact | 83,022 | 29,662 | 64.3% | 9.77 | 6,766 | 44.95 | 2.08 | 3 | -3/+3 | -0.060 | 1.142 | 0.9737 | 0.0041 | 76.5% |
+| `hair_edges_bokeh` (256×256) | Lossless | 85,628 | 85,550 | 0.1% | 9.19 | 24,326 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 19.3% |
+| `hair_edges_bokeh` | Archival | 85,628 | 84,567 | 1.2% | 11.72 | 27,577 | 51.65 | 0.44 | 2 | -2/+2 | -0.002 | 0.444 | 0.9973 | 0.0018 | 44.5% |
+| `hair_edges_bokeh` | Balanced | 85,628 | 68,129 | 20.4% | 10.61 | 26,799 | 47.67 | 1.11 | 2 | -2/+2 | -0.026 | 0.799 | 0.9919 | 0.0033 | 57.0% |
+| `hair_edges_bokeh` | Compact | 85,628 | 61,500 | 28.2% | 9.40 | 25,026 | 47.12 | 1.26 | 3 | -3/+3 | -0.096 | 0.834 | 0.9911 | 0.0034 | 65.3% |
+| `microtexture_pores` (256×256) | Lossless | 81,165 | 80,672 | 0.6% | 7.10 | 664 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 12.4% |
+| `microtexture_pores` | Archival | 81,165 | 69,768 | 14.0% | 12.61 | 1,915 | 50.22 | 0.62 | 2 | -2/+2 | +0.002 | 0.614 | 0.9959 | 0.0024 | 32.3% |
+| `microtexture_pores` | Balanced | 81,165 | 52,433 | 35.4% | 11.17 | 2,307 | 46.80 | 1.36 | 2 | -2/+2 | -0.012 | 0.933 | 0.9877 | 0.0034 | 45.6% |
+| `microtexture_pores` | Compact | 81,165 | 48,035 | 40.8% | 10.69 | 2,377 | 45.68 | 1.76 | 3 | -3/+3 | -0.024 | 1.037 | 0.9835 | 0.0037 | 54.1% |
+| `alpha_cutout_feather` (256×256) | Lossless | 176,342 | 175,529 | 0.5% | 9.43 | 46,060 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 28.1% |
+| `alpha_cutout_feather` | Archival | 176,342 | 36,985 | 79.0% | 7.99 | 11,646 | 55.23 | 0.19 | 2 | -2/+2 | -0.000 | 0.195 | 0.9976 | 0.0010 | 77.6% |
+| `alpha_cutout_feather` | Balanced | 176,342 | 26,997 | 84.7% | 7.25 | 10,958 | 51.63 | 0.45 | 2 | -2/+2 | -0.008 | 0.315 | 0.9923 | 0.0015 | 83.5% |
+| `alpha_cutout_feather` | Compact | 176,342 | 22,719 | 87.1% | 7.09 | 10,888 | 50.67 | 0.56 | 3 | -3/+3 | -0.028 | 0.343 | 0.9903 | 0.0016 | 88.3% |
+| `grayscale_portrait` (256×256) | Lossless | 33,183 | 33,059 | 0.4% | 2.04 | 170 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 16.8% |
+| `grayscale_portrait` | Archival | 33,183 | 20,884 | 37.1% | 6.65 | 173 | 50.00 | 0.65 | 2 | -2/+2 | +0.002 | 0.649 | 0.9917 | 0.0021 | 45.8% |
+| `grayscale_portrait` | Balanced | 33,183 | 16,878 | 49.1% | 5.70 | 176 | 46.43 | 1.48 | 2 | -2/+2 | -0.016 | 0.989 | 0.9811 | 0.0033 | 67.0% |
+| `grayscale_portrait` | Compact | 33,183 | 14,811 | 55.4% | 5.20 | 173 | 45.37 | 1.89 | 3 | -3/+3 | -0.039 | 1.089 | 0.9758 | 0.0036 | 74.9% |
+| `solid_color` (128×128) | All 4 | 364 | 331 | 9.1% | 0.36–0.45 | 1 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 100.0% |
+| `edge_1x1` | All 4 | 69 | 69 | 0.0% | 0.01–0.03 | 1 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 0.0% |
+| `edge_1x64` | All 4 | 93 | 93 / 88 | 0.0% / 5.4% | 0.02–0.04 | 64 / 57 | inf | 0.00 | 0 | +0/+0 | +0.000 | 0.000 | 1.0000 | 0.0000 | 28.1–34.4% |
+| `edge_64x1` | Lossless–Cmp | 77 | 77–110 | 0.0% to -42.9% | 0.01–0.03 | 64–43 | inf–51.72 | 0.00–0.44 | 0–2 | -2/+1 | -0.109 to +0.055 | 0.000–0.328 | 1.0000–0.9999 | 0.0000–0.0023 | 39.1–50.8% |
+| `edge_17x13` | Arch / Bal / Cmp | 418 | 376 / 335 / 343 | 10.0 / 19.9 / 17.9% | 0.06–0.07 | 221 | 50.68 / 47.17 / 46.73 | 0.56–1.38 | 2 / 2 / 3 | -3/+2 | -0.175 to +0.086 | 0.551–0.914 | 0.9993–0.9980 | 0.0022–0.0034 | 12.4–25.8% |
 
 Notes on table metrics:
 - On `alpha_cutout_feather`, `compute_metrics` averages across all 4 channels including pinned `alpha == 0` / `255`, inflating PSNR/MSE/MAE relative to visible RGB error alone.
-- Under lossy presets, unique color count increases compared to the original (e.g., `portrait_skin_grain`: `4,380 -> 7,809`, `microtexture_pores`: `664 -> 2,497`) because monochrome IGN dithering populates nearby truecolor shades (significantly fewer stray chromatic shades than prior uncoupled rounding).
+- Under lossy presets, unique color count increases compared to the original (e.g., `portrait_skin_grain`: `4,380 -> 6,766`, `microtexture_pores`: `664 -> 2,377`) because 120°-phase-separated IGN dithering and uncoupled shadow rounding populate nearby truecolor shades (fewer stray shades than prior fully uncoupled rounding).
 - `solid_color` is bit-exact and hits the lossless `Up` row bypass across all lossy presets (`331 B`, `100.0%` zeros, `PSNR = inf`).
 - On tiny 1-row inputs such as `edge_64x1`, the default `skip_if_larger = true` returns the original 77-byte PNG unchanged.
 
@@ -75,21 +76,21 @@ Measured by `eval_suite` on the same corpus (`*Ex%` = percentage of channel samp
 
 | Image | Preset | Det % | Mid % | Sm % | Det MAE | Det Ex% | Mid MAE | Mid Ex% | Sm MAE | Sm Ex% |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `portrait_skin_grain` | Archival | 1.7% | 16.7% | 81.5% | 0.120 | 88.0% | 0.652 | 35.1% | 0.663 | 33.7% |
-| `portrait_skin_grain` | Balanced | 1.7% | 16.7% | 81.5% | 0.535 | 46.8% | 0.973 | 27.7% | 1.032 | 24.9% |
-| `portrait_skin_grain` | Compact | 1.7% | 16.7% | 81.5% | 0.551 | 45.3% | 1.487 | 17.9% | 1.300 | 21.0% |
-| `hair_edges_bokeh` | Archival | 33.7% | 8.6% | 57.8% | 0.027 | 97.3% | 0.618 | 38.5% | 0.661 | 33.9% |
-| `hair_edges_bokeh` | Balanced | 33.7% | 8.6% | 57.8% | 0.511 | 49.1% | 0.944 | 27.9% | 0.966 | 27.5% |
-| `hair_edges_bokeh` | Compact | 33.7% | 8.6% | 57.8% | 0.511 | 49.0% | 1.200 | 22.9% | 1.132 | 25.3% |
-| `microtexture_pores` | Archival | 5.0% | 73.3% | 21.7% | 0.314 | 68.6% | 0.623 | 38.0% | 0.659 | 34.1% |
-| `microtexture_pores` | Balanced | 5.0% | 73.3% | 21.7% | 0.588 | 41.3% | 0.947 | 27.7% | 1.012 | 25.8% |
-| `microtexture_pores` | Compact | 5.0% | 73.3% | 21.7% | 0.648 | 37.2% | 1.242 | 22.3% | 1.303 | 21.5% |
-| `alpha_cutout_feather` | Archival | 12.6% | 5.9% | 81.6% | 0.173 | 82.7% | 0.492 | 51.0% | 0.177 | 82.3% |
-| `alpha_cutout_feather` | Balanced | 12.6% | 5.9% | 81.6% | 0.440 | 56.5% | 0.712 | 43.2% | 0.268 | 80.3% |
-| `alpha_cutout_feather` | Compact | 12.6% | 5.9% | 81.6% | 0.456 | 54.8% | 0.982 | 37.6% | 0.333 | 79.1% |
+| `portrait_skin_grain` | Archival | 1.7% | 16.7% | 81.5% | 0.122 | 87.8% | 0.650 | 35.4% | 0.663 | 33.7% |
+| `portrait_skin_grain` | Balanced | 1.7% | 16.7% | 81.5% | 0.522 | 48.0% | 0.975 | 27.8% | 1.031 | 24.9% |
+| `portrait_skin_grain` | Compact | 1.7% | 16.7% | 81.5% | 0.522 | 47.9% | 1.205 | 25.9% | 1.142 | 24.7% |
+| `hair_edges_bokeh` | Archival | 33.7% | 8.6% | 57.8% | 0.027 | 97.3% | 0.621 | 38.1% | 0.661 | 33.9% |
+| `hair_edges_bokeh` | Balanced | 33.7% | 8.6% | 57.8% | 0.487 | 51.4% | 0.930 | 27.5% | 0.961 | 27.9% |
+| `hair_edges_bokeh` | Compact | 33.7% | 8.6% | 57.8% | 0.486 | 51.4% | 1.007 | 27.6% | 1.012 | 27.9% |
+| `microtexture_pores` | Archival | 5.0% | 73.3% | 21.7% | 0.310 | 69.0% | 0.621 | 38.2% | 0.659 | 34.1% |
+| `microtexture_pores` | Balanced | 5.0% | 73.3% | 21.7% | 0.595 | 40.5% | 0.932 | 27.7% | 1.013 | 26.0% |
+| `microtexture_pores` | Compact | 5.0% | 73.3% | 21.7% | 0.593 | 40.8% | 1.039 | 27.3% | 1.131 | 25.6% |
+| `alpha_cutout_feather` | Archival | 12.6% | 5.9% | 81.6% | 0.174 | 82.6% | 0.491 | 51.1% | 0.177 | 82.3% |
+| `alpha_cutout_feather` | Balanced | 12.6% | 5.9% | 81.6% | 0.437 | 56.7% | 0.684 | 43.1% | 0.270 | 80.2% |
+| `alpha_cutout_feather` | Compact | 12.6% | 5.9% | 81.6% | 0.435 | 56.5% | 0.825 | 42.1% | 0.294 | 80.2% |
 | `grayscale_portrait` | Archival | 1.7% | 18.1% | 80.2% | 0.062 | 93.8% | 0.652 | 35.1% | 0.661 | 33.9% |
 | `grayscale_portrait` | Balanced | 1.7% | 18.1% | 80.2% | 0.484 | 51.7% | 0.940 | 27.6% | 1.010 | 24.8% |
-| `grayscale_portrait` | Compact | 1.7% | 18.1% | 80.2% | 0.549 | 45.8% | 1.454 | 18.2% | 1.281 | 21.2% |
+| `grayscale_portrait` | Compact | 1.7% | 18.1% | 80.2% | 0.515 | 48.5% | 1.162 | 26.9% | 1.085 | 25.1% |
 
 ### Large Smooth Gradients (1920×1080)
 
@@ -97,18 +98,18 @@ Measured with `skip_if_larger = false` inside `eval_suite` (`Orig (B)` here is V
 
 | Image | Preset | Orig (B) | Out (B) | Saved % | Time (ms) | PSNR (dB) | MaxE | Bias | MaxRowB | MaxJ | Oklab ΔE | Zero % | Shift (dx, dy) px |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `sky_gradient_1080p` | Lossless | 9,339 | 9,339 | 0.0% | 40.5 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
-| `sky_gradient_1080p` | Archival | 9,339 | 9,339 | 0.0% | 20.0 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
-| `sky_gradient_1080p` | Balanced | 9,339 | 9,339 | 0.0% | 20.1 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
-| `sky_gradient_1080p` | Compact | 9,339 | 9,339 | 0.0% | 22.6 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
-| `studio_vignette_1080p` | Lossless | 304,696 | 304,696 | 0.0% | 119.2 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 93.6% | `(-0.000, -0.000)` |
-| `studio_vignette_1080p` | Archival | 304,696 | 279,337 | 8.3% | 148.2 | 49.10 | 1 | -0.549 | -0.885 | 2 | 0.0029 | 95.5% | `(+0.205, +0.091)` |
-| `studio_vignette_1080p` | Balanced | 304,696 | 175,157 | 42.5% | 148.3 | 46.96 | 2 | -0.555 | -0.940 | 4 | 0.0033 | 95.8% | `(+0.219, +0.292)` |
-| `studio_vignette_1080p` | Compact | 304,696 | 116,236 | 61.9% | 136.3 | 44.13 | 3 | -0.936 | -1.502 | 6 | 0.0049 | 96.8% | `(+0.524, +0.564)` |
+| `sky_gradient_1080p` | Lossless | 9,339 | 9,339 | 0.0% | 40.0 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
+| `sky_gradient_1080p` | Archival | 9,339 | 9,339 | 0.0% | 21.3 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
+| `sky_gradient_1080p` | Balanced | 9,339 | 9,339 | 0.0% | 21.0 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
+| `sky_gradient_1080p` | Compact | 9,339 | 9,339 | 0.0% | 19.6 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 100.0% | `(+0.000, -0.000)` |
+| `studio_vignette_1080p` | Lossless | 304,696 | 304,696 | 0.0% | 118.1 | inf | 0 | +0.000 | +0.000 | 0 | 0.0000 | 93.6% | `(-0.000, -0.000)` |
+| `studio_vignette_1080p` | Archival | 304,696 | 279,337 | 8.3% | 185.2 | 49.10 | 1 | -0.549 | -0.885 | 2 | 0.0029 | 95.5% | `(+0.205, +0.091)` |
+| `studio_vignette_1080p` | Balanced | 304,696 | 182,192 | 40.2% | 157.3 | 46.96 | 2 | -0.555 | -0.941 | 4 | 0.0033 | 95.8% | `(+0.218, +0.293)` |
+| `studio_vignette_1080p` | Compact | 304,696 | 145,840 | 52.1% | 151.4 | 45.72 | 3 | -0.747 | -1.185 | 5 | 0.0040 | 96.4% | `(+0.299, +0.406)` |
 
 On pure synthetic 1080p gradients:
-- **1D vertical gradients (`sky_gradient_1080p`):** Per-row lossless `Paeth`/`Up` bypass yields exact `9,339 B` (`0.0%` vs `Lossless`, `100.0%` zeros, `PSNR = inf`, zero shift) across all lossy presets in ~20–23 ms.
-- **2D radial vignette (`studio_vignette_1080p`):** Chroma-coupled rounding + single `t^2` curve + mask-scaled 2D feedback slashes `Balanced` from `271 KB` (`10.9%`) to **`175 KB` (`42.5%`)** and `Compact` from `225 KB` (`26.2%`) to **`116 KB` (`61.9%`, `PSNR +0.35 dB`)**, while keeping `Balanced` shift tight at `(+0.219, +0.292) px`. Trade-offs: `Balanced` `PSNR` shifts from `48.42` to `46.96 dB` (`-1.46 dB`, `Bias -0.441 -> -0.555`, `MaxRowB -0.782 -> -0.940`); `Compact` shift rises from `(+0.407, +0.299)` to `(+0.524, +0.564) px` (`+29%` on X, `+89%` on Y) and `MaxJ` rises from `5` to `6`.
+- **1D vertical gradients (`sky_gradient_1080p`):** Per-row lossless `Paeth`/`Up` bypass yields exact `9,339 B` (`0.0%` vs `Lossless`, `100.0%` zeros, `PSNR = inf`, zero shift) across all lossy presets in ~20–21 ms.
+- **2D radial vignette (`studio_vignette_1080p`):** Tightening `Compact` to `q_smooth = 4.0` / `dz_smooth = 3.0` with Weber shadow protection, 120°-phase-separated IGN, and smooth chroma-coupling spread-tolerance ramps cuts `Compact` shift from `(+0.524, +0.564)` down to **`(+0.299, +0.406) px`**, drops `MaxJ` from `6` back to **`5`**, lifts `PSNR` from `44.13` to **`45.72 dB` (`+1.59 dB`)**, and retains `52.1%` savings (`146 KB` vs `225 KB` in `v0.2.2`). `Balanced` sits at `182 KB` (`40.2%`, `46.96 dB`, `Shift (+0.218, +0.293) px`).
 
 *(Note: real-photo multi-megapixel spot-checks run on external local fixtures are omitted from this table because those fixtures are not committed to the repository.)*
 
@@ -219,10 +220,10 @@ pub fn export_canvas_batch_item(
 - **Known limitations**:
   - Caller-supplied `PreservedChunks` passed to `optimize_raw_pixels_*_with_metadata` are validated with the same chunk-count, ASCII chunk-type, RFC 2083 length, and cumulative overhead-charged byte limits as decoded PNG streams (`metadata::validate_preserved_chunks`); direct callers of `encode_png_from_filtered` must also invoke `metadata::filter_chunks_for_output` to enforce exclusion, deduplication, and placement rules. Fixed-length payload internals (e.g., `pHYs`, `sRGB`, `iCCP` zlib bodies) are not inspected.
   - `flate2` + `zlib-rs` (levels `1..=9`) prioritizes interactive encoding speed over exhaustive bit-level repacking in pure `Lossless` mode; heavier offline optimizers can still shave extra bytes on strictly lossless streams.
-  - PNG `Average` floor rounding `(a + b) >> 1` combined with deadzone stalling still produces residual negative bias and subpixel shift on smooth rising slopes: `Archival` keeps `sd_gain = 0.0` (`studio_vignette_1080p` `MaxRowB -0.885` LSB, `Shift (+0.205, +0.091) px`), `Balanced` (`sd_gain = 0.25`, loop DC gain `1.00`, mask-scaled by `ts^2`) shows `MaxRowB -0.940` LSB and `Shift (+0.219, +0.292) px`, and `Compact` (`sd_gain = 0.25`, loop DC gain `1.00`) shows `MaxRowB -1.502` LSB and `Shift (+0.524, +0.564) px`.
+  - PNG `Average` floor rounding `(a + b) >> 1` combined with deadzone stalling still produces residual negative bias and subpixel shift on smooth rising slopes: `Archival` keeps `sd_gain = 0.0` (`studio_vignette_1080p` `MaxRowB -0.885` LSB, `Shift (+0.205, +0.091) px`), `Balanced` (`sd_gain = 0.25`, loop DC gain `1.00`, mask-scaled by `ts^2`) shows `MaxRowB -0.941` LSB and `Shift (+0.218, +0.293) px`, and `Compact` (`q_smooth = 4.0`, `dz_smooth = 3.0`, `sd_gain = 0.25`) shows `MaxRowB -1.185` LSB and `Shift (+0.299, +0.406) px`.
   - When RGB channel residuals differ by more than `couple_spread` (`1.25` LSB at `Balanced`–`Max`), channels are still quantized independently, so strongly chromatic gradients with opposite slopes across channels can develop small directional chroma offsets.
   - Under strong contrast stretching (e.g., 6× local stretch), chroma-coupled quantization can group low-spread gradient grain into slightly larger 2–3 px monochrome clusters compared to uncoupled per-channel noise.
-  - Hard-threshold deadzone quantization with non-zero minimum step `k >= 1` creates a jump from `0` to `±step` at `|x| = dz`. The discrete preset knots (`Balanced`, `Compact`, `Max`) sit clear of integer residual boundaries, though intermediate `quality` values (`q = 10..=18`, `31..=45`, `56..=75`, `83..=97`) still straddle integers under `±0.5 * dither_amp`. In addition, `max_e_clamp = (max_err - 1e-4).ceil()` produces 1-LSB clamp transitions at `q = 50 -> 51` (`2 -> 3`) and `q = 80 -> 81` (`3 -> 4`).
+  - Hard-threshold deadzone quantization with non-zero minimum step `k >= 1` creates a jump from `0` to `±step` at `|x| = dz`. At `Y >= 55`, `Archival` (`1.5 ± 0.25`), `Balanced`, and `Max` sit clear of integer residual boundaries, whereas `Compact` (`dz_smooth = 3.0 ± 0.35`) and intermediate `quality` intervals (`q = 10..=18`, `31..=45`, `61..=84`, `89..=98`) straddle integers under `±0.5 * dither_amp` (strict interior crossings); in deep shadows (`Y < 55`), Weber scaling (`0.60..1.0`) sweeps `dz` across integer boundaries. In addition, `max_e_clamp = (max_err - 1e-4).ceil()` produces 1-LSB clamp transitions at `q = 50 -> 51` (`2 -> 3`) and `q = 80 -> 81` (`3 -> 4`).
   - 16-bit PNGs are explicitly rejected (`Error::UnsupportedBitDepth(16)`).
   - `VelvetAvg` is a single-pass sequential 2D DPCM loop (holding only one rolling previous row when `keep_recon = false`, plus two rolling `f32` error-accumulator rows when `sd_gain > 0.0`, i.e., `q >= 26`). Under `parallel`, single-image workloads parallelize `VisualMask` strip computation (`>= 65,536` pixels), while `optimize_png_bytes_sequential`, `optimize_raw_pixels_sequential`, `optimize_raw_pixels_sequential_with_metadata`, and batch CLI workers run strictly single-threaded within each image (no nested Rayon fan-out).
 

@@ -327,6 +327,30 @@ pub fn encode_png_from_filtered(
     after_idat: &[RawChunk],
     compression_level: u8,
 ) -> Result<Vec<u8>, Error> {
+    encode_png_from_filtered_with_progress(
+        width,
+        height,
+        layout,
+        filtered_stream,
+        before_idat,
+        after_idat,
+        compression_level,
+        |_, _| {},
+    )
+}
+
+/// Same as [`encode_png_from_filtered`], reporting DEFLATE input bytes processed `(done, total)`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_png_from_filtered_with_progress<F: FnMut(usize, usize)>(
+    width: u32,
+    height: u32,
+    layout: PixelLayout,
+    filtered_stream: &[u8],
+    before_idat: &[RawChunk],
+    after_idat: &[RawChunk],
+    compression_level: u8,
+    mut progress: F,
+) -> Result<Vec<u8>, Error> {
     if width == 0 || height == 0 {
         return Err(Error::EncodeError("dimensions must be > 0".into()));
     }
@@ -349,13 +373,24 @@ pub fn encode_png_from_filtered(
         });
     }
 
+    const CHUNK_BYTES: usize = 64 * 1024;
+    let total = filtered_stream.len();
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(u32::from(compression_level)));
-    encoder
-        .write_all(filtered_stream)
-        .map_err(|e| Error::EncodeError(e.to_string()))?;
+    let mut done = 0usize;
+    for chunk in filtered_stream.chunks(CHUNK_BYTES) {
+        encoder
+            .write_all(chunk)
+            .map_err(|e| Error::EncodeError(e.to_string()))?;
+        done += chunk.len();
+        // Report final `total` only after `encoder.finish()` completes so 100% reflects finished DEFLATE.
+        if done < total {
+            progress(done, total);
+        }
+    }
     let idat = encoder
         .finish()
         .map_err(|e| Error::EncodeError(e.to_string()))?;
+    progress(total, total);
 
     let meta_bytes: usize = before_idat
         .iter()
