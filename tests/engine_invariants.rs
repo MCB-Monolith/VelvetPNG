@@ -518,7 +518,7 @@ fn velvet_avg_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
         "Balanced subpixel shift too large on vignette: ({bsx:+.3}, {bsy:+.3}) px"
     );
     assert!(
-        csx.abs() < 0.50 && csy.abs() < 0.50,
+        csx.abs() < 0.60 && csy.abs() < 0.60,
         "Compact subpixel shift too large on vignette: ({csx:+.3}, {csy:+.3}) px"
     );
 
@@ -534,5 +534,214 @@ fn velvet_avg_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
         "Compact ({} B) should be meaningfully smaller than Balanced ({} B) on portrait",
         pcmp_png.len(),
         pbal_png.len()
+    );
+}
+
+#[test]
+fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independent() {
+    // Non-gray near-neutral Rgba8 ramp: avoids `-> GrayAlpha8` compaction so `slim_png` exercises
+    // `shared_rgb_r`, and creates real 1-LSB inter-channel residual differences (`spread <= 1.25`).
+    let (w, h) = (128u32, 128u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let mut rgba_alt_rgb = Vec::with_capacity((w * h * 4) as usize);
+    let mut rgba_chromatic = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let base = (40.0 + 160.0 * ((x + y) as f64 / (w + h - 2) as f64)).round() as u8;
+            let r = base.saturating_add(if (x + y) % 3 == 0 { 1 } else { 0 });
+            let g = base;
+            let b = base.saturating_sub(if y % 4 == 0 { 1 } else { 0 });
+            let a = (180.0 + 55.0 * (x as f64 / (w - 1) as f64) + 12.0 * (y as f64 * 0.08).sin())
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            rgba.extend_from_slice(&[r, g, b, a]);
+            // Spatially varying RGB slopes with identical alpha: defeats shift-invariance of PNG
+            // `Average` so any RGB->alpha leakage from `shared_rgb_r` changes alpha output.
+            let alt_r = 240u8.saturating_sub(r);
+            let alt_g = (40.0 + 160.0 * (y as f64 / (h - 1) as f64)).round() as u8;
+            let alt_b = (60.0 + 140.0 * (x as f64 / (w - 1) as f64)).round() as u8;
+            rgba_alt_rgb.extend_from_slice(&[alt_r, alt_g, alt_b, a]);
+            // Opposite-slope RGB residuals (`spread > couple_spread = 1.25`) to test uncoupled path.
+            let cr = ((x as f64 * 2.1 + y as f64 * 0.5) % 200.0 + 28.0).round() as u8;
+            let cg = 128u8;
+            let cb = (228.0 - ((x as f64 * 1.9 + y as f64 * 0.7) % 200.0)).round() as u8;
+            rgba_chromatic.extend_from_slice(&[cr, cg, cb, a]);
+        }
+    }
+    let mask = compute_visual_mask(&rgba, w, h, PixelLayout::Rgba8);
+    let bal = optimize_pixels_lossy(
+        &rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Balanced.quality(),
+        &mask,
+        &mut |_, _| {},
+    );
+    let bal_alt = optimize_pixels_lossy(
+        &rgba_alt_rgb,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Balanced.quality(),
+        &mask,
+        &mut |_, _| {},
+    );
+    let arch = optimize_pixels_lossy(
+        &rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Archival.quality(),
+        &mask,
+        &mut |_, _| {},
+    );
+    let low_mask = velvetpng::mask::VisualMask {
+        width: w,
+        height: h,
+        tolerance_scale: vec![0.69; (w * h) as usize],
+    };
+    let bal_low_mask = optimize_pixels_lossy(
+        &rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Balanced.quality(),
+        &low_mask,
+        &mut |_, _| {},
+    );
+    let full_mask = velvetpng::mask::VisualMask {
+        width: w,
+        height: h,
+        tolerance_scale: vec![1.0; (w * h) as usize],
+    };
+    let bal_chromatic = optimize_pixels_lossy(
+        &rgba_chromatic,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        Preset::Balanced.quality(),
+        &full_mask,
+        &mut |_, _| {},
+    );
+
+    let mut cfg = velvetpng::OptimizeConfig::from_preset(Preset::Balanced);
+    cfg.skip_if_larger = false;
+    cfg.compression_level = 6;
+    cfg.clear_hidden_alpha = false;
+    let full_png =
+        encode_png_from_filtered(w, h, PixelLayout::Rgba8, &bal.filtered, &[], &[], 6).unwrap();
+    let (slim_png, rep) = velvetpng::optimize_raw_pixels_with_progress(
+        &rgba,
+        w,
+        h,
+        PixelLayout::Rgba8,
+        &cfg,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(rep.output_layout, PixelLayout::Rgba8);
+    assert_eq!(full_png, slim_png, "keep_recon=false must match true under chroma coupling");
+    assert_eq!(rep.filter_counts, bal.filter_counts);
+
+    let stride = w as usize * 4 + 1;
+    let mut identical_rgb_step_count = 0usize;
+    let mut nz_total = 0usize;
+    let mut nz_identical = 0usize;
+    let mut arch_nz_total = 0usize;
+    let mut arch_nz_identical = 0usize;
+    let mut low_mask_nz_total = 0usize;
+    let mut low_mask_nz_identical = 0usize;
+    let mut chrom_nz_total = 0usize;
+    let mut chrom_nz_identical = 0usize;
+    let mut rgb_diff_count = 0usize;
+    let mut coupled_zone_pixels = 0usize;
+    for y in 1..h as usize {
+        for x in 1..w as usize {
+            let i = (y * w as usize + x) * 4;
+            let off = y * stride + 1 + x * 4;
+            let (dr, dg, db) = (bal.filtered[off], bal.filtered[off + 1], bal.filtered[off + 2]);
+            let (adr, adg, adb) = (
+                bal_alt.filtered[off],
+                bal_alt.filtered[off + 1],
+                bal_alt.filtered[off + 2],
+            );
+            if dr != adr || dg != adg || db != adb {
+                rgb_diff_count += 1;
+            }
+            if mask.at(x, y) >= 0.70 {
+                coupled_zone_pixels += 1;
+                if dr == dg && dg == db {
+                    identical_rgb_step_count += 1;
+                }
+                if dr != 0 || dg != 0 || db != 0 {
+                    nz_total += 1;
+                    if dr == dg && dg == db {
+                        nz_identical += 1;
+                    }
+                }
+                let (ar, ag, ab) =
+                    (arch.filtered[off], arch.filtered[off + 1], arch.filtered[off + 2]);
+                if ar != 0 || ag != 0 || ab != 0 {
+                    arch_nz_total += 1;
+                    if ar == ag && ag == ab {
+                        arch_nz_identical += 1;
+                    }
+                }
+                let (lr, lg, lb) = (
+                    bal_low_mask.filtered[off],
+                    bal_low_mask.filtered[off + 1],
+                    bal_low_mask.filtered[off + 2],
+                );
+                if lr != 0 || lg != 0 || lb != 0 {
+                    low_mask_nz_total += 1;
+                    if lr == lg && lg == lb {
+                        low_mask_nz_identical += 1;
+                    }
+                }
+            }
+            let (cr, cg, cb) = (
+                bal_chromatic.filtered[off],
+                bal_chromatic.filtered[off + 1],
+                bal_chromatic.filtered[off + 2],
+            );
+            if (cr != 0 || cg != 0 || cb != 0) && x > 4 && y > 4 {
+                chrom_nz_total += 1;
+                if cr == cg && cg == cb {
+                    chrom_nz_identical += 1;
+                }
+            }
+            assert_eq!(
+                bal.reconstructed[i + 3],
+                bal_alt.reconstructed[i + 3],
+                "alpha channel must stay independent of RGB coupling at ({x},{y})"
+            );
+        }
+    }
+    assert!(
+        rgb_diff_count > 5_000,
+        "rgba_alt_rgb must produce distinct RGB residuals, got {rgb_diff_count}"
+    );
+    assert!(coupled_zone_pixels > 1000, "expected substantial smooth/transition zone");
+    assert!(
+        identical_rgb_step_count as f64 / coupled_zone_pixels as f64 > 0.75,
+        "expected most coupled-zone pixels to share one quantized residual, got {identical_rgb_step_count}/{coupled_zone_pixels}"
+    );
+    assert!(
+        nz_total > 1000 && nz_identical as f64 / nz_total as f64 > 0.75,
+        "expected most non-zero coupled-zone residuals to match across RGB, got {nz_identical}/{nz_total}"
+    );
+    assert!(
+        arch_nz_total > 500 && (arch_nz_identical as f64 / arch_nz_total as f64) < 0.30,
+        "Archival (couple_spread=0.0) must not couple non-zero residuals, got {arch_nz_identical}/{arch_nz_total}"
+    );
+    assert!(
+        low_mask_nz_total > 1000
+            && (low_mask_nz_identical as f64 / low_mask_nz_total as f64) < 0.30,
+        "m=0.69 (< 0.70 gate) must not couple non-zero residuals, got {low_mask_nz_identical}/{low_mask_nz_total}"
+    );
+    assert!(
+        chrom_nz_total > 1000 && (chrom_nz_identical as f64 / chrom_nz_total as f64) < 0.25,
+        "opposite-slope chromatic residuals must stay uncoupled, got {chrom_nz_identical}/{chrom_nz_total}"
     );
 }

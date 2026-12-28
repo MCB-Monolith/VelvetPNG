@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Changed
+- **Single concave mask curve (`ts = t^2`):** Removed double-smoothstep flattening between `VisualMask` and `VelvetAvg` so sharp edges and textured mid-zones retain stronger protection (`Archival` `hair_edges_bokeh` `DetExact 95.0% -> 97.3%`, `microtexture_pores` `DetMAE 0.476 -> 0.314` / `0.722 -> 0.588` / `0.872 -> 0.648`). Trade-off: `Archival` outputs grow slightly (`microtexture_pores`: `59,616 -> 68,088 B`, savings `26.5% -> 16.1%`; `portrait_skin_grain`: `49,712 -> 50,965 B`).
+- **Mask-scaled 2D leaky feedback (`eff_sd = sd_gain * ts^2`):** Raised `Balanced` `sd_gain` to `0.25` (loop DC gain `1.00` in smooth zones, monotonic `0.0 -> 0.0 -> 0.25 -> 0.25 -> 0.25` across `q = 1..=100`, tapering cleanly to `0.0` on edges).
+- **Chroma-coupled smooth-zone rounding (`m >= 0.70`, `q >= 26`):** RGB pixels whose residual-space 3-channel L∞ deviation from the mean stays within `couple_spread = 1.25 * (sd_gain / KNOTS[2].sd_gain).clamp(0.0, 1.0)` (ramping from `0.0` at `Archival` to `1.25` LSB at `Balanced`–`Max`, up to `2.50` LSB peak-to-peak) share one quantized RGB residual (sign and magnitude) across `R`, `G`, and `B` while keeping alpha strictly independent. Cuts chromatic speckle and reduces PNG sizes substantially (`studio_vignette_1080p` `Balanced`: `271 KB -> 175 KB` / `42.5%`, `Compact`: `225 KB -> 116 KB` / `61.9%`; `portrait_skin_grain`: `54.1% / 65.3%`; `microtexture_pores`: `42.8% / 48.1%`). Trade-off: `studio_vignette_1080p` `Compact` shift increases from `(+0.407, +0.299)` to `(+0.524, +0.564) px` (`+29%` on X, `+89%` on Y; `MaxJ 5 -> 6`), and `Balanced` vignette PSNR shifts from `48.42` to `46.96 dB` (`Bias -0.441 -> -0.555`, `MaxRowB -0.782 -> -0.940`).
+- Updated `README.md` benchmarks, mechanisms, and `Known limitations`, and added chroma-coupling (positive, negative, and `Archival`/`m < 0.70` gating) & alpha-independence tests in `tests/engine_invariants.rs`.
+
 ## [0.2.2] - 2026-12-27
 
 ### Fixed

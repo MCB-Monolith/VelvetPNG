@@ -9,14 +9,20 @@
 //!   preventing 1D vertical gradients, letterbox bars, and flat UI bands from inflating under `Average`.
 //! - Falls back directly to lossless adaptive filtering when `width == 1` (since every pixel
 //!   has `x == 0`, `Average` with virtual `a = 0` would inflate residuals without changing pixels).
-//! - Modulates quantization step `q` and deadzone `dz` continuously from [`VisualMask`], keeping
-//!   edges, eyelashes, hair strands, pores, specular catchlights, and alpha boundaries crisp.
+//! - Modulates quantization step `q`, deadzone `dz`, and 2D feedback gain continuously via a
+//!   single concave curve `ts = t^2` (`t = ((m - 0.15) / 0.85).clamp(0.0, 1.0)`) on top of
+//!   [`VisualMask`]'s S-curve (avoiding double-smoothstep flattening across textured mid-zones).
 //! - Applies monotonic monochrome Interleaved Gradient Noise (IGN) threshold modulation in smooth
 //!   regions to dissolve faint deadzone contour rings into fine neutral grain.
-//! - Uses symmetric zero-centered deadzone quantization (`|o - pred + noise + sd_gain * e_prev| <= dz -> 0`)
-//!   with monotonic 2D isotropic leaky error feedback (`0.5 * (acc_left + acc_up)` on `y >= 1`,
-//!   1D `acc_left` on `y == 0`) active for `q >= 26` (`sd_gain > 0.0`), paired with a strict
-//!   `max_e_clamp` inside the feedback path to counter rising-slope deadzone lag and shift.
+//! - Uses symmetric zero-centered deadzone quantization (`|o - pred + noise + eff_sd * e_prev| <= dz -> 0`)
+//!   with monotonic mask-scaled 2D isotropic leaky error feedback (`eff_sd = sd_gain * ts^2`,
+//!   `0.5 * (acc_left + acc_up)` on `y >= 1`, 1D `acc_left` on `y == 0`) active for `q >= 26`
+//!   (`sd_gain > 0.0`), paired with a strict `max_e_clamp` to bound per-channel error.
+//! - Shares a single quantized RGB residual `quantize_deadzone(avg, q, dz)` (sign and magnitude)
+//!   in smooth/transition color zones (`m >= 0.70`, `q >= 26`) whenever the 3-channel L∞ deviation
+//!   from the mean stays within `couple_spread` (ramping from `0.0` at `q = 25` to
+//!   `CHROMA_COUPLE_SPREAD = 1.25` LSB at `Balanced`–`Max`, peak-to-peak up to `2.50` LSB).
+//!   Suppresses chromatic speckle while preserving `Archival` fidelity and keeping alpha independent.
 //! - Pins `alpha == 0`, `alpha == 255`, RGB under `alpha == 0`, and opaque RGB pixels directly
 //!   adjacent (`left` or `up`) to `alpha == 0` so transparent cutout borders never quantize
 //!   against zeroed or hidden neighbor RGB values.
@@ -61,6 +67,10 @@ struct Knot {
 }
 
 const SD_DECAY: f32 = 0.75;
+/// Minimum [`VisualMask`] value where RGB pixels with small residual-space spread share one deadzone decision.
+const CHROMA_COUPLE_MIN_MASK: f32 = 0.70;
+/// Maximum deviation of any RGB residual from the 3-channel mean (in LSB) to couple rounding.
+const CHROMA_COUPLE_SPREAD: f32 = 1.25;
 
 const KNOTS: [Knot; 5] = [
     Knot {
@@ -86,8 +96,8 @@ const KNOTS: [Knot; 5] = [
         sd_cap: 0.0,
         max_err: 2.0,
     },
-    // Balanced (q = 50): sub-unity-gain 2D feedback (loop DC gain 0.80) counters deadzone shift
-    // without overshooting `max_e_clamp` as aggressively as `sd_gain = 0.30`.
+    // Balanced (q = 50): mask-scaled 2D feedback (loop DC gain 1.00 in smooth areas, tapering
+    // to 0.0 on edges via `ts^2`) counters deadzone shift without hurting detail/mid-texture.
     Knot {
         q: 50.0,
         q_smooth: 4.0,
@@ -95,7 +105,7 @@ const KNOTS: [Knot; 5] = [
         dz_smooth: 2.5,
         dz_edge: 0.5,
         dither_amp: 0.65,
-        sd_gain: 0.20,
+        sd_gain: 0.25,
         sd_cap: 3.0,
         max_err: 2.0,
     },
@@ -266,6 +276,9 @@ pub(crate) fn optimize_internal(
 
     let params = VelvetAvgParams::from_quality(quality);
     let use_sd = params.sd_gain > 0.0 && params.sd_cap > 0.0;
+    // Ramp chroma-coupling threshold smoothly from 0.0 at Archival (q=25) to 1.25 at Balanced+
+    // so Archival preserves ~50 dB fidelity and q=25->26 has no abrupt jump.
+    let couple_spread = CHROMA_COUPLE_SPREAD * (params.sd_gain / KNOTS[2].sd_gain).clamp(0.0, 1.0);
     // Use `ceil()` (with small float tolerance) so integer clamp thresholds align cleanly with
     // preset knots (`Archival`/`Balanced` <= 2, `Compact` <= 3, `Max` <= 4). Note this produces
     // 1-LSB clamp steps at `q = 50 -> 51` (`2 -> 3`) and `q = 80 -> 81` (`3 -> 4`).
@@ -369,7 +382,9 @@ pub(crate) fn optimize_internal(
         for x in 0..w {
             let m = mask.at(x, y);
             let t = ((m - 0.15) / 0.85).clamp(0.0, 1.0);
-            let ts = t * t * (3.0 - 2.0 * t);
+            // Single concave curve on top of VisualMask's S-curve (avoids double-smoothstep
+            // collapsing the 0.70..0.99 transition band onto the smooth ceiling).
+            let ts = t * t;
             let q = params.q_edge + (params.q_smooth - params.q_edge) * ts;
             let dz = params.dz_edge + (params.dz_smooth - params.dz_edge) * ts;
             let noise = if params.dither_amp > 0.0 {
@@ -377,6 +392,7 @@ pub(crate) fn optimize_internal(
             } else {
                 0.0
             };
+            let eff_sd = params.sd_gain * ts * ts;
             let base = x * bpp;
             let transparent = has_alpha && orig_row[base + alpha_ch] == 0;
             let borders_transparent = has_alpha
@@ -384,10 +400,62 @@ pub(crate) fn optimize_internal(
                 && ((x > 0 && orig_row[base - bpp + alpha_ch] == 0)
                     || orig_prev.is_some_and(|op| op[base + alpha_ch] == 0));
 
+            // Cache predictor and feedback values for RGB when evaluating chroma coupling so they
+            // are not recomputed in the per-channel loop below.
+            let mut cached_pred = [0i32; 3];
+            let mut cached_eprev = [0.0f32; 3];
+            let mut has_cache = false;
+            // Share one quantized RGB residual (sign and magnitude) in smooth/transition color
+            // zones when the L∞ deviation from the 3-channel mean stays within `couple_spread`.
+            let shared_rgb_r = if use_sd
+                && couple_spread > 0.0
+                && bpp >= 3
+                && x > 0
+                && !transparent
+                && !borders_transparent
+                && m >= CHROMA_COUPLE_MIN_MASK
+            {
+                let mut xs = [0.0f32; 3];
+                for ch in 0..3 {
+                    let idx = base + ch;
+                    let o = orig_row[idx] as i32;
+                    let pred = if y == 0 {
+                        curr_row_buf[idx - bpp] as i32
+                    } else {
+                        let a = curr_row_buf[idx - bpp] as i32;
+                        let b = prev_row[idx] as i32;
+                        (a + b) >> 1
+                    };
+                    let e_prev = if y > 0 {
+                        0.5 * (acc_curr[idx - bpp] + acc_prev[idx])
+                    } else {
+                        acc_curr[idx - bpp]
+                    };
+                    cached_pred[ch] = pred;
+                    cached_eprev[ch] = e_prev;
+                    xs[ch] = (o - pred) as f32 + noise + eff_sd * e_prev;
+                }
+                has_cache = true;
+                let avg = (xs[0] + xs[1] + xs[2]) * (1.0 / 3.0);
+                let spread = (xs[0] - avg)
+                    .abs()
+                    .max((xs[1] - avg).abs())
+                    .max((xs[2] - avg).abs());
+                if spread <= couple_spread {
+                    Some(quantize_deadzone(avg, q, dz))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             for ch in 0..bpp {
                 let idx = base + ch;
                 let o = orig_row[idx] as i32;
-                let pred = if y == 0 {
+                let pred = if has_cache && ch < 3 {
+                    cached_pred[ch]
+                } else if y == 0 {
                     if x > 0 {
                         curr_row_buf[idx - bpp] as i32
                     } else {
@@ -419,7 +487,9 @@ pub(crate) fn optimize_internal(
                         ((pred + r_raw).clamp(1, 254), false)
                     }
                 } else {
-                    let e_prev = if use_sd {
+                    let e_prev = if has_cache && ch < 3 {
+                        cached_eprev[ch]
+                    } else if use_sd {
                         if y > 0 {
                             0.5 * (acc_curr[idx - bpp] + acc_prev[idx])
                         } else {
@@ -428,8 +498,14 @@ pub(crate) fn optimize_internal(
                     } else {
                         0.0
                     };
-                    let r_raw =
-                        quantize_deadzone((o - pred) as f32 + noise + params.sd_gain * e_prev, q, dz);
+                    let r_raw = match shared_rgb_r {
+                        Some(sr) => sr,
+                        None => quantize_deadzone(
+                            (o - pred) as f32 + noise + eff_sd * e_prev,
+                            q,
+                            dz,
+                        ),
+                    };
                     let mut cand = (pred + r_raw).clamp(0, 255);
                     if use_sd {
                         cand = cand.clamp((o - max_e_clamp).max(0), (o + max_e_clamp).min(255));
