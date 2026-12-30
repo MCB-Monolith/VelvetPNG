@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-30
+
+### Fixed
+- **Restored active `VisualMask` detail protection across all `quality = 1..=100` values and presets (`src/engine/velvet_lattice.rs`):** In `v0.4.0`, `edge_t` dropped to `0.0` at both `Archival` (`q = 25`) and `Balanced` (`q = 50`), disabling detail protection completely because `VisualMask` never drops below `0.15`. `VelvetLatticeParams::from_quality` now keeps `q_edge = 1` (bit-exact lossless sharp details) and a strictly monotonically non-increasing `edge_t > 0.15` across every `q` in `1..=100`:
+  - **`Archival` (`q = 25`, band `1..=35`):** `edge_t` ramps `0.85 (q=1) -> 0.55 (q=25) -> 0.35 (q=35)`. `eval_suite` `Det MAE` recovers from `0.503/0.496/0.497` (`v0.4.0`) to `0.022/0.098/0.311` (`hair_edges_bokeh` `DetEx 97.8%`, beating `v0.3.1` `97.3%`).
+  - **`Balanced` (`q = 50`, band `36..=65`):** `edge_t` ramps `0.35 (q=36) -> 0.30 (q=50) -> 0.25 (q=65)`. `eval_suite` `Det MAE` drops from `0.666/0.668/0.665` (`v0.4.0`) to `0.081/0.304/0.648` (`hair_edges_bokeh` `DetEx 91.9%`, vs `51.4%` in `v0.3.1`).
+  - **`Compact` (`q = 80`, band `66..=100`):** `edge_t` ramps `0.25 (q=66) -> 0.22 (q=80) -> 0.18 (q=100)` (`q_edge = 1`, lossless sharp details) and `mid_t` ramps `0.85 (q=66) -> 0.55 (q=80) -> 0.35 (q=100)` (strictly `mid_t > edge_t`, keeping `0.22..0.55` on `2Z` with `MaxE <= 1`). `eval_suite` `hair_edges_bokeh` `Det MAE` improves from `0.521` (`v0.4.0`) to `0.099` (`DetEx 91.1%`). On `microtexture_pores`, `Archival` matches `v0.3.1` (`0.311 / 68.9%` vs `0.310 / 69.0%`), while `Balanced` (`0.648 / 35.2%` vs `0.595 / 40.5%`) and `Compact` (`0.798 / 34.9%` vs `0.593 / 40.8%`) sit above `v0.3.1` because pore pixels mostly lie above `edge_t = 0.30 / 0.22` (still below `Mid`/`Sm` `0.993 / 0.982` on `Compact`).
+- **Removed `Top2` adaptive filter selection in favor of strictly isotropic PNG `Average` across all lossy presets:** Eliminates diagonal contour-plateau banding seen on smooth sky gradients under `Top2`/`Paeth`, eliminates the `Balanced > Archival` size inversion on `hair_edges_bokeh` (`81,419 -> 80,961 -> 70,055 B`) and `studio_vignette_1080p` (`287,623 -> 279,337 -> 232,080 B`), removes RGB-dependent filter selection on `q = 1..=35` (tightening semi-transparent alpha independence), and simplifies `src/engine/velvet_lattice.rs` (dropping `FilterMode`, `prescreen_row`, `prescreen_top2_filters`, `row_entropy_cost`, the unused `trial` `RowBuf`, the unreachable `Paeth` cutout-boundary check on `Average`, and unused `allow_parallel` forwarding in `src/engine/mod.rs` / `src/lib.rs`). Trade-off: on pure synthetic smooth 2D gradients, isotropic `Average` produces larger `Archival` outputs with lower PSNR than `v0.4.0`'s `Top2` (`studio_vignette_1080p`: `287,623` vs `181,342 B`, `49.06` vs `51.16 dB`, bias `-0.603` vs `-0.121`), trading bytes for zero diagonal banding.
+
+### Added
+- Non-vacuous mask-protection regression test `velvet_lattice_keeps_detail_mask_active_on_all_presets` (`tests/engine_invariants.rs`), monotonic `edge_t > 0.15` / `q_edge == 1` / `mid_t > edge_t` checks across `q = 1..=100`, and a steep-step deep-shadow (`|o - pred| >= 6`, `luma < 45`) sub-test ensuring `q_shadow = 2` is exercised for `|r| >= 3`.
+
 ## [0.4.0] - 2026-12-30
 
 ### Changed

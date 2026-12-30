@@ -61,13 +61,11 @@ fn velvet_lattice_preserves_alpha_zero_and_roundtrips_filtered_stream() {
 #[test]
 fn velvet_lattice_pins_non_transparent_pixels_bordering_transparent_cutouts() {
     // Interior 2x2 transparent cutout (`x in 4..=5 && y in 4..=5`) inside a 24x16 linear RGB
-    // plane so NO row triggers 1D lossless bypass, `Archival` selects `Paeth` on row 6, and
-    // pure `left_only`, `up_only`, and `Paeth up_left_only` pixels carry odd offsets that any
-    // missing branch of `borders_transparent` would quantize away.
+    // plane so NO row triggers 1D lossless bypass and pure `left_only` / `up_only` pixels carry
+    // odd offsets that any missing branch of `borders_transparent` would quantize away.
     let (w, h) = (24usize, 16usize);
     let mut saw_left_only = false;
     let mut saw_up_only = false;
-    let mut saw_paeth_ul_only = false;
 
     for clear_hidden in [true, false] {
         for q in [
@@ -86,10 +84,7 @@ fn velvet_lattice_pins_non_transparent_pixels_bordering_transparent_cutouts() {
                         let r = (80 + x * 4 + y * 2) as u8;
                         let g = (90 + x * 2 + y * 4) as u8;
                         let b = (100 + x * 3 + y * 3) as u8;
-                        let odd_bump = if (x == 6 && y == 4)
-                            || (x == 4 && y == 6)
-                            || (x == 6 && y == 6)
-                        {
+                        let odd_bump = if (x == 6 && y == 4) || (x == 4 && y == 6) {
                             1u8
                         } else {
                             0u8
@@ -120,38 +115,23 @@ fn velvet_lattice_pins_non_transparent_pixels_bordering_transparent_cutouts() {
                 &mask,
                 &mut |_, _| {},
             );
-            let stride = w * 4 + 1;
             for y in 0..h {
-                let row_filter = out.filtered[y * stride];
                 for x in 0..w {
                     let i = (y * w + x) * 4;
                     let a = pixels[i + 3];
                     let left_zero = x > 0 && pixels[i - 1] == 0;
                     let up_zero = y > 0 && pixels[i - w * 4 + 3] == 0;
-                    let ul_zero = x > 0 && y > 0 && pixels[i - w * 4 - 1] == 0;
-                    if a > 0 && left_zero && !up_zero && !ul_zero {
+                    if a > 0 && left_zero && !up_zero {
                         saw_left_only = true;
                     }
-                    if a > 0 && up_zero && !left_zero && !ul_zero {
+                    if a > 0 && up_zero && !left_zero {
                         saw_up_only = true;
                     }
-                    if a > 0
-                        && row_filter == PngFilter::Paeth as u8
-                        && ul_zero
-                        && !left_zero
-                        && !up_zero
-                    {
-                        saw_paeth_ul_only = true;
-                    }
-                    if a > 0
-                        && (left_zero
-                            || up_zero
-                            || (row_filter == PngFilter::Paeth as u8 && ul_zero))
-                    {
+                    if a > 0 && (left_zero || up_zero) {
                         assert_eq!(
                             &out.reconstructed[i..i + 3],
                             &pixels[i..i + 3],
-                            "boundary RGB corrupted at ({x},{y}) q={q} clear_hidden={clear_hidden} filter={row_filter}"
+                            "boundary RGB corrupted at ({x},{y}) q={q} clear_hidden={clear_hidden}"
                         );
                     }
                 }
@@ -160,10 +140,6 @@ fn velvet_lattice_pins_non_transparent_pixels_bordering_transparent_cutouts() {
     }
     assert!(saw_left_only, "test must exercise pure left cutout boundary");
     assert!(saw_up_only, "test must exercise pure up cutout boundary");
-    assert!(
-        saw_paeth_ul_only,
-        "test must exercise pure up_left cutout boundary under Paeth"
-    );
 }
 
 #[test]
@@ -477,10 +453,31 @@ fn velvet_lattice_bypasses_1d_constant_and_repeated_rows_losslessly() {
 fn velvet_lattice_quality_bounds_and_transitions_across_1_to_100() {
     let img = common::portrait_skin_grain(128, 128);
     let mask = compute_visual_mask(&img.pixels, 128, 128, PixelLayout::Rgb8);
+    let mut prev_edge_t = 1.0f32;
     for q in 1u8..=100 {
         let p = velvet_lattice::VelvetLatticeParams::from_quality(q);
         let expected_cap = if q <= 65 { 1 } else { 2 };
         assert_eq!(p.max_err, expected_cap, "q={q}");
+        assert_eq!(p.q_edge, 1, "q={q} must keep sharp edges lossless (q_edge = 1)");
+        assert!(
+            p.edge_t > 0.15,
+            "q={q} edge_t ({}) must stay strictly above VisualMask floor 0.15",
+            p.edge_t
+        );
+        assert!(
+            p.edge_t <= prev_edge_t + 1e-6,
+            "q={q} edge_t ({}) must be monotonically non-increasing (prev {prev_edge_t})",
+            p.edge_t
+        );
+        prev_edge_t = p.edge_t;
+        if q >= 66 {
+            assert!(
+                p.mid_t > p.edge_t,
+                "q={q} mid_t ({}) must stay strictly above edge_t ({})",
+                p.mid_t,
+                p.edge_t
+            );
+        }
         let out = optimize_pixels_lossy(&img.pixels, 128, 128, PixelLayout::Rgb8, q, &mask, &mut |_, _| {});
         let max_err = img
             .pixels
@@ -502,6 +499,89 @@ fn velvet_lattice_quality_bounds_and_transitions_across_1_to_100() {
             assert_eq!(p.q_mid, 2);
             assert_eq!(p.q_shadow, 2);
         }
+    }
+}
+
+#[test]
+fn velvet_lattice_keeps_detail_mask_active_on_all_presets() {
+    let img = common::hair_edges_bokeh(128, 128);
+    let mask = compute_visual_mask(&img.pixels, img.width, img.height, PixelLayout::Rgb8);
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (mut prev_det_mae, mut prev_size) = (-1.0f64, usize::MAX);
+
+    for (preset, max_det_mae) in [
+        (Preset::Archival, 0.25f64),
+        (Preset::Balanced, 0.50f64),
+        (Preset::Compact, 0.65f64),
+    ] {
+        let params = velvet_lattice::VelvetLatticeParams::from_quality(preset.quality());
+        let out = optimize_pixels_lossy(
+            &img.pixels,
+            img.width,
+            img.height,
+            PixelLayout::Rgb8,
+            preset.quality(),
+            &mask,
+            &mut |_, _| {},
+        );
+        let png =
+            encode_png_from_filtered(img.width, img.height, PixelLayout::Rgb8, &out.filtered, &[], &[], 9)
+                .unwrap();
+
+        let (mut protected_px, mut det_sum, mut det_n, mut sm_sum, mut sm_n) =
+            (0usize, 0.0f64, 0usize, 0.0f64, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                let m = mask.at(x, y);
+                let i = (y * w + x) * 3;
+                let e = (0..3)
+                    .map(|c| (out.reconstructed[i + c] as i32 - img.pixels[i + c] as i32).abs())
+                    .collect::<Vec<_>>();
+                if m < params.edge_t {
+                    protected_px += 1;
+                    assert_eq!(
+                        e,
+                        [0, 0, 0],
+                        "{preset:?} modified protected edge pixel at ({x},{y}) mask={m:.3} < edge_t={:.3}",
+                        params.edge_t
+                    );
+                }
+                let mae_px = (e[0] + e[1] + e[2]) as f64 / 3.0;
+                if m < 0.70 {
+                    det_sum += mae_px;
+                    det_n += 1;
+                } else if m >= 0.99 {
+                    sm_sum += mae_px;
+                    sm_n += 1;
+                }
+            }
+        }
+        assert!(
+            protected_px > 50,
+            "{preset:?} protected too few detail pixels ({protected_px}) with edge_t={:.3}",
+            params.edge_t
+        );
+        let det_mae = det_sum / det_n.max(1) as f64;
+        let sm_mae = sm_sum / sm_n.max(1) as f64;
+        assert!(
+            det_mae < max_det_mae,
+            "{preset:?} DetMAE {det_mae:.3} exceeded {max_det_mae:.3} (mask weakened?)"
+        );
+        assert!(
+            det_mae < sm_mae * 0.85,
+            "{preset:?} DetMAE {det_mae:.3} must stay well below SmMAE {sm_mae:.3}"
+        );
+        assert!(
+            det_mae >= prev_det_mae,
+            "{preset:?} DetMAE {det_mae:.3} unexpectedly lower than previous preset {prev_det_mae:.3}"
+        );
+        assert!(
+            png.len() < prev_size,
+            "{preset:?} ({} B) unexpected size jump vs {prev_size} B",
+            png.len()
+        );
+        prev_det_mae = det_mae;
+        prev_size = png.len();
     }
 }
 
@@ -782,6 +862,54 @@ fn velvet_lattice_shadow_caps_and_strict_alpha_independence() {
             }
         }
     }
+
+    // 1b. Steep-step dark region (`luma < 45`, `|o - pred| >= 6`): non-vacuously proves `q_shadow = 2`
+    //     keeps nonzero shadow residuals on `2Z` with `err <= 1` even on `Compact` and `q = 100`.
+    let (sw, sh) = (32u32, 16u32);
+    let mut steep_dark = Vec::with_capacity((sw * sh * 3) as usize);
+    for y in 0..sh {
+        for x in 0..sw {
+            let v = if ((x / 2) + (y / 2)) % 2 == 0 { 10u8 } else { 31u8 };
+            steep_dark.extend_from_slice(&[v, v, v]);
+        }
+    }
+    let smask = velvetpng::mask::VisualMask {
+        width: sw,
+        height: sh,
+        tolerance_scale: vec![1.0; (sw * sh) as usize],
+    };
+    let mut saw_shadow_ge3 = 0usize;
+    for q in [Preset::Compact.quality(), 100u8] {
+        let out = optimize_pixels_lossy(
+            &steep_dark,
+            sw,
+            sh,
+            PixelLayout::Rgb8,
+            q,
+            &smask,
+            &mut |_, _| {},
+        );
+        let stride = sw as usize * 3 + 1;
+        for y in 1..sh as usize {
+            for x in 1..sw as usize {
+                let off = y * stride + 1 + x * 3;
+                let pi = (y * sw as usize + x) * 3;
+                for c in 0..3 {
+                    let r = out.filtered[off + c] as i8;
+                    assert_eq!(r % 2, 0, "steep shadow off-2Z residual={r} at q={q} ({x},{y},{c})");
+                    if r.unsigned_abs() >= 3 {
+                        saw_shadow_ge3 += 1;
+                        let err = (out.reconstructed[pi + c] as i32 - steep_dark[pi + c] as i32).abs();
+                        assert!(
+                            err <= 1,
+                            "steep shadow nonzero 2Z step exceeded MaxE <= 1 at q={q} ({x},{y},{c}): r={r} err={err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_shadow_ge3 > 50, "steep shadow test must actually exercise |r| >= 3 ({saw_shadow_ge3})");
 
     // 2. Varying-RGB vs constant-RGB alpha independence on Fixed-Average tiers (including
     //    `Compact` `q = 80` where `freq_tie = true` for RGB, confirming zero cross-channel

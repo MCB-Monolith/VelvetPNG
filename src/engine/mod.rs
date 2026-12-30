@@ -45,7 +45,6 @@ pub(crate) fn optimize_pixels_lossy_filtered_only(
     layout: PixelLayout,
     quality: u8,
     mask: &VisualMask,
-    allow_parallel: bool,
     progress: &mut dyn FnMut(u32, u32),
 ) -> (Vec<u8>, [u32; 5]) {
     let out = velvet_lattice::optimize_internal(
@@ -56,7 +55,6 @@ pub(crate) fn optimize_pixels_lossy_filtered_only(
         quality,
         mask,
         false,
-        allow_parallel,
         progress,
     );
     (out.filtered, out.filter_counts)

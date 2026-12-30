@@ -1,64 +1,48 @@
-//! Shared Discrete-Lattice Mask-Adaptive DPCM Engine (`VelvetLattice`).
+//! Isotropic Discrete-Lattice Mask-Adaptive `Average`-DPCM Engine (`VelvetLattice`).
 //!
 //! Operates in continuous 8-bit truecolor (`Gray8`, `GrayAlpha8`, `Rgb8`, `Rgba8`) without
-//! palette quantization, keeping scanline residuals on shared discrete integer lattices so
-//! Huffman coding shrinks dramatically without injecting excess high-frequency grain:
+//! palette quantization, combining strictly isotropic 2D PNG `Average` filtering (`Sub` on row `0`)
+//! with shared discrete integer residual lattices and **always-active `VisualMask` detail
+//! protection (`q_edge = 1`, `edge_t > 0.15`) across every lossy quality `1..=100`**:
 //!
-//! - **`q = 1..=35` (`Archival` = `25`)**: `2Z` even-residual lattice (`strict MaxE <= 1`) with
-//!   fast top-2 per-row adaptive PNG filter selection (5-filter SAD pre-screen followed by
-//!   running-entropy scoring) and frequency-guided midpoint tie-breaking. For `q < 25`, sharp
-//!   details below `edge_t` remain bit-exact lossless (`q_edge = 1`).
-//! - **`q = 36..=65` (`Balanced` = `50`)**: `3Z` residual lattice (`strict MaxE <= 1`) with
-//!   isotropic `Average` filtering (`Sub` on row `0`). For `q < 50`, sharp details below
-//!   `edge_t` remain bit-exact lossless (`q_edge = 1`).
-//! - **`q = 66..=100` (`Compact` = `80`)**: Nested dyadic `4Z ⊂ 2Z` residual lattice
-//!   (`strict MaxE <= 2`, smooth deadzone `dz_smooth = 2.1`) with `Average` filtering,
-//!   tightening mid-textures, sharp details (`m < 0.30`), and deep shadows (`luma < 45`) to
-//!   the nested `2Z` sub-lattice (`MaxE <= 1` on mid-textures/details and on nonzero shadow
-//!   steps; smooth shadows still allow `±2 -> 0` deadzone snapping up to `floor(dz_smooth)`).
+//! - **`q = 1..=35` (`Archival` = `25`)**: `2Z` even-residual lattice (`strict MaxE <= 1`,
+//!   `freq_tie = true`). Sharp details below `edge_t` (`0.85` at `1` → `0.55` at `25` → `0.35`
+//!   at `35`) stay bit-exact lossless (`q_edge = 1`).
+//! - **`q = 36..=65` (`Balanced` = `50`)**: `3Z` residual lattice (`strict MaxE <= 1`). Sharp
+//!   details below `edge_t` (`0.35` at `36` → `0.30` at `50` → `0.25` at `65`) stay bit-exact
+//!   lossless (`q_edge = 1`).
+//! - **`q = 66..=100` (`Compact` = `80`)**: Nested dyadic `4Z ⊂ 2Z ⊂ 1Z` residual lattice
+//!   (`strict MaxE <= 2`, `dz_smooth = 2.1`, `shadow_luma = 45.0`, `q_shadow = 2`,
+//!   `freq_tie = true`). Sharp details below `edge_t` (`0.25` at `66` → `0.22` at `80` → `0.18`
+//!   at `100`) stay bit-exact lossless (`q_edge = 1`); mid-textures (`edge_t <= m < mid_t`,
+//!   where `mid_t` ramps `0.85` at `66` → `0.55` at `80` → `0.35` at `100`) use `2Z` (`MaxE <= 1`);
+//!   smooth deep shadows (`luma < 45 && m >= mid_t`) allow `±2 -> 0` deadzone zero-snapping up to
+//!   `dz_cap = max(max_e, floor(dz_smooth))` while keeping `|r| >= 3` on `2Z` (`MaxE <= 1`).
 //! - **Lossless 1D row bypass**: On `y >= 1`, exact duplicate rows emit `Up` (all zeros) and
-//!   horizontally constant rows emit `Paeth` (when `prev_row` is also horizontally constant)
-//!   or `Sub` (fallback when `prev_row` varies horizontally).
-//! - **Alpha & cutout-boundary protection**: Strictly pins `alpha == 0`, `alpha == 255`,
+//!   horizontally constant rows emit `Paeth` (when `prev_row` is also horizontally constant) or
+//!   `Sub` (fallback when `prev_row` varies horizontally).
+//! - **Alpha & cutout-boundary protection**: Strictly pins `x == 0`, `alpha == 0`, `alpha == 255`,
 //!   hidden RGB under `alpha == 0`, and non-transparent (`a > 0`) RGB pixels bordering `alpha == 0`
-//!   (`left`, `up`, and `up_left` under `Paeth`). On non-bypass rows, semi-transparent alpha
-//!   (`1..=254`) snaps onto `2Z` (`strict MaxE <= 1`, clamped to `1..=254`, `freq_tie = false`)
-//!   without consulting RGB luminance or shared RGB symbol frequencies (`q < 25` and `36..=49`
-//!   still consult `VisualMask` `edge_t`, and 1D lossless bypass checks full-row RGB+A).
+//!   (`left` or `up`). On non-bypass rows, semi-transparent alpha (`1..=254`) snaps onto `2Z`
+//!   (`clamp(1, 254)`, `dz_smooth = 0.0`, `freq_tie = false`, `MaxE <= 1`) without consulting RGB
+//!   luminance or shared RGB symbol frequencies (it still consults `VisualMask` `edge_t` where
+//!   `q_edge = 1`, and 1D lossless bypass checks full-row RGB+A equality/constancy).
 
 use crate::config::PixelLayout;
 use crate::engine::{EngineOutput, compute_zero_residual_pct};
 use crate::filter::{PngFilter, predict_byte};
 use crate::mask::VisualMask;
 
-#[cfg(feature = "parallel")]
-use rayon::prelude::*;
-
-#[cfg(feature = "parallel")]
-const MIN_PARALLEL_PIXELS: usize = 65_536;
-
-/// Per-row PNG scanline filter selection strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FilterMode {
-    /// Fixed `Average` on `y >= 1` (`Sub` on row `0`).
-    Average,
-    /// Lossless 5-filter SAD pre-screen keeping the top 2 candidates per row,
-    /// scored by running symbol entropy.
-    Top2,
-}
-
 /// Discrete lattice parameters derived from `quality: 1..=100`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VelvetLatticeParams {
-    /// Scanline filter selection strategy.
-    pub filter_mode: FilterMode,
     /// Residual lattice step in smooth regions (`m >= mid_t`).
     pub q_smooth: i32,
     /// Residual lattice step in mid-texture regions (`edge_t <= m < mid_t`).
     pub q_mid: i32,
-    /// Residual lattice step on sharp edges/microtextures (`m < edge_t`).
+    /// Residual lattice step on sharp edges/microtextures (`m < edge_t`, always `1`).
     pub q_edge: i32,
-    /// VisualMask threshold below which `q_edge` applies.
+    /// VisualMask threshold below which `q_edge` applies (strictly `> 0.15` for all `1..=100`).
     pub edge_t: f32,
     /// VisualMask threshold at or above which `q_smooth` applies.
     pub mid_t: f32,
@@ -76,20 +60,21 @@ pub struct VelvetLatticeParams {
 }
 
 impl VelvetLatticeParams {
-    /// Map `quality` in `1..=100` onto discrete nested residual lattice parameters.
+    /// Map `quality` in `1..=100` onto monotonically non-increasing `edge_t` and discrete
+    /// nested residual lattice parameters with active detail protection on every quality value.
     pub fn from_quality(quality: u8) -> Self {
         let q = quality.clamp(1, 100);
         if q <= 35 {
-            let edge_t = if q < 25 {
-                0.85 * ((25 - q) as f32 / 24.0)
+            // 0.85 (q=1) -> 0.55 (Archival q=25) -> 0.35 (q=35)
+            let edge_t = if q <= 25 {
+                0.85 + (0.55 - 0.85) * ((q - 1) as f32 / 24.0)
             } else {
-                0.0
+                0.55 + (0.35 - 0.55) * ((q - 25) as f32 / 10.0)
             };
             Self {
-                filter_mode: FilterMode::Top2,
                 q_smooth: 2,
                 q_mid: 2,
-                q_edge: if q < 25 { 1 } else { 2 },
+                q_edge: 1,
                 edge_t,
                 mid_t: 1.0,
                 dz_smooth: 0.0,
@@ -99,16 +84,16 @@ impl VelvetLatticeParams {
                 max_err: 1,
             }
         } else if q <= 65 {
-            let edge_t = if q < 50 {
-                0.30 * ((50 - q) as f32 / 14.0)
+            // 0.35 (q=36) -> 0.30 (Balanced q=50) -> 0.25 (q=65)
+            let edge_t = if q <= 50 {
+                0.35 + (0.30 - 0.35) * ((q - 36) as f32 / 14.0)
             } else {
-                0.0
+                0.30 + (0.25 - 0.30) * ((q - 50) as f32 / 15.0)
             };
             Self {
-                filter_mode: FilterMode::Average,
                 q_smooth: 3,
                 q_mid: 3,
-                q_edge: if q < 50 { 1 } else { 3 },
+                q_edge: 1,
                 edge_t,
                 mid_t: 1.0,
                 dz_smooth: 0.0,
@@ -118,19 +103,20 @@ impl VelvetLatticeParams {
                 max_err: 1,
             }
         } else {
-            let mid_t = if q <= 80 {
+            // edge_t: 0.25 (q=66) -> 0.22 (Compact q=80) -> 0.18 (q=100)
+            // mid_t:  0.85 (q=66) -> 0.55 (Compact q=80) -> 0.35 (q=100)
+            let (edge_t, mid_t) = if q <= 80 {
                 let t = (q - 66) as f32 / 14.0;
-                0.85 + (0.55 - 0.85) * t
+                (0.25 + (0.22 - 0.25) * t, 0.85 + (0.55 - 0.85) * t)
             } else {
                 let t = (q - 80) as f32 / 20.0;
-                (0.55 + (0.30 - 0.55) * t).max(0.30)
+                (0.22 + (0.18 - 0.22) * t, 0.55 + (0.35 - 0.55) * t)
             };
             Self {
-                filter_mode: FilterMode::Average,
                 q_smooth: 4,
                 q_mid: 2,
-                q_edge: 2,
-                edge_t: 0.30,
+                q_edge: 1,
+                edge_t,
                 mid_t,
                 dz_smooth: 2.1,
                 shadow_luma: 45.0,
@@ -170,84 +156,6 @@ fn validate_inputs(
         pixel_count,
         "visual mask length must match width * height"
     );
-}
-
-#[inline]
-fn prescreen_row(row: &[u8], prev: Option<&[u8]>, w: usize, bpp: usize) -> [u8; 2] {
-    // On row 0 (`up = ul = 0`), `Up == None` and `Paeth == Sub`; only evaluate distinct filters.
-    let candidates: &[usize] = if prev.is_some() {
-        &[0, 1, 2, 3, 4]
-    } else {
-        &[0, 1, 3]
-    };
-    let mut sad = [0u64; 5];
-    for x in 0..w {
-        let base = x * bpp;
-        for c in 0..bpp {
-            let off = base + c;
-            let cur = row[off];
-            let left = if x > 0 { row[off - bpp] } else { 0 };
-            let (up, ul) = match prev {
-                Some(pr) => (pr[off], if x > 0 { pr[off - bpp] } else { 0 }),
-                None => (0, 0),
-            };
-            for &fi in candidates {
-                let pred = predict_byte(PngFilter::ALL[fi], left, up, ul);
-                sad[fi] += (cur.wrapping_sub(pred) as i8).unsigned_abs() as u64;
-            }
-        }
-    }
-    let mut best_i = candidates[0];
-    let mut sec_i = candidates[1];
-    if sad[sec_i] < sad[best_i] {
-        std::mem::swap(&mut best_i, &mut sec_i);
-    }
-    for &i in &candidates[2..] {
-        if sad[i] < sad[best_i] {
-            sec_i = best_i;
-            best_i = i;
-        } else if sad[i] < sad[sec_i] {
-            sec_i = i;
-        }
-    }
-    [best_i as u8, sec_i as u8]
-}
-
-fn prescreen_top2_filters(
-    pixels: &[u8],
-    w: usize,
-    h: usize,
-    bpp: usize,
-    allow_parallel: bool,
-) -> Vec<[u8; 2]> {
-    let row_bytes = w * bpp;
-    let mut top2 = vec![[PngFilter::Average as u8, PngFilter::Paeth as u8]; h];
-
-    #[cfg(feature = "parallel")]
-    if allow_parallel && w.saturating_mul(h) >= MIN_PARALLEL_PIXELS {
-        top2.par_iter_mut().enumerate().for_each(|(y, slot)| {
-            let row = &pixels[y * row_bytes..(y + 1) * row_bytes];
-            let prev = if y > 0 {
-                Some(&pixels[(y - 1) * row_bytes..y * row_bytes])
-            } else {
-                None
-            };
-            *slot = prescreen_row(row, prev, w, bpp);
-        });
-        return top2;
-    }
-
-    let _ = allow_parallel;
-    for (y, slot) in top2.iter_mut().enumerate() {
-        let row = &pixels[y * row_bytes..(y + 1) * row_bytes];
-        let prev = if y > 0 {
-            Some(&pixels[(y - 1) * row_bytes..y * row_bytes])
-        } else {
-            None
-        };
-        *slot = prescreen_row(row, prev, w, bpp);
-    }
-    top2
 }
 
 /// Snap `o` to the nearest residual lattice point `rec = pred + k * q` while enforcing
@@ -329,7 +237,6 @@ fn snap_lattice_strict(
     chosen.clamp((o - max_e).max(0), (o + max_e).min(255))
 }
 
-#[derive(Clone)]
 struct RowBuf {
     pixels: Vec<u8>,
     filtered: Vec<u8>,
@@ -346,20 +253,6 @@ impl RowBuf {
     }
 }
 
-#[inline]
-fn row_entropy_cost(base_freq: &[u32; 256], row_freq: &[u32; 256], total_after: u64) -> f64 {
-    let total_f = total_after.max(1) as f64;
-    let mut bits = 0.0f64;
-    for s in 0..256 {
-        let d = row_freq[s];
-        if d > 0 {
-            let f = (base_freq[s] as u64 + d as u64) as f64;
-            bits += d as f64 * (total_f / f).log2();
-        }
-    }
-    bits
-}
-
 #[allow(clippy::too_many_arguments)]
 fn encode_row_lattice(
     filter: PngFilter,
@@ -373,11 +266,10 @@ fn encode_row_lattice(
     bpp: usize,
     has_alpha: bool,
     params: &VelvetLatticeParams,
-    score_entropy: bool,
     out: &mut RowBuf,
-) -> f64 {
+) {
     let alpha_ch = bpp - 1;
-    if score_entropy || params.freq_tie {
+    if params.freq_tie {
         out.row_freq = [0u32; 256];
     }
 
@@ -411,26 +303,14 @@ fn encode_row_lattice(
         let borders_transparent = has_alpha
             && !transparent
             && ((x > 0 && orig_row[base - bpp + alpha_ch] == 0)
-                || orig_prev.is_some_and(|op| {
-                    op[base + alpha_ch] == 0
-                        || (filter == PngFilter::Paeth
-                            && x > 0
-                            && op[base - bpp + alpha_ch] == 0)
-                }));
+                || orig_prev.is_some_and(|op| op[base + alpha_ch] == 0));
 
         for ch in 0..bpp {
             let off = base + ch;
             let o = orig_row[off] as i32;
             let left = if x > 0 { out.pixels[off - bpp] } else { 0 };
-            let (up, ul) = if y > 0 {
-                (
-                    recon_prev[off],
-                    if x > 0 { recon_prev[off - bpp] } else { 0 },
-                )
-            } else {
-                (0, 0)
-            };
-            let pred = predict_byte(filter, left, up, ul) as i32;
+            let up = if y > 0 { recon_prev[off] } else { 0 };
+            let pred = predict_byte(filter, left, up, 0) as i32;
             let is_alpha = has_alpha && ch == alpha_ch;
 
             let rec_i = if x == 0 || transparent || (!is_alpha && borders_transparent) {
@@ -473,21 +353,14 @@ fn encode_row_lattice(
             let sym = rec.wrapping_sub(pred as u8);
             out.pixels[off] = rec;
             out.filtered[off] = sym;
-            if score_entropy || params.freq_tie {
+            if params.freq_tie {
                 out.row_freq[sym as usize] += 1;
             }
         }
     }
-
-    if score_entropy {
-        let total_after = (y as u64 + 1) * (w * bpp) as u64;
-        row_entropy_cost(run_freq, &out.row_freq, total_after)
-    } else {
-        0.0
-    }
 }
 
-/// Optimize an 8-bit pixel buffer using shared discrete residual lattices (`VelvetLattice`).
+/// Optimize an 8-bit pixel buffer using isotropic `Average` residual lattices (`VelvetLattice`).
 ///
 /// When `quality == 0` or `width <= 1`, performs bit-exact lossless adaptive filtering.
 pub fn optimize(
@@ -499,7 +372,7 @@ pub fn optimize(
     mask: &VisualMask,
     progress: &mut dyn FnMut(u32, u32),
 ) -> EngineOutput {
-    optimize_internal(pixels, width, height, layout, quality, mask, true, true, progress)
+    optimize_internal(pixels, width, height, layout, quality, mask, true, progress)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -511,7 +384,6 @@ pub(crate) fn optimize_internal(
     quality: u8,
     mask: &VisualMask,
     keep_recon: bool,
-    allow_parallel: bool,
     progress: &mut dyn FnMut(u32, u32),
 ) -> EngineOutput {
     validate_inputs(pixels, width, height, layout, mask);
@@ -539,13 +411,6 @@ pub(crate) fn optimize_internal(
 
     let params = VelvetLatticeParams::from_quality(quality);
     let has_alpha = layout.has_alpha();
-    let use_top2 = params.filter_mode == FilterMode::Top2;
-
-    let top2_filters = if use_top2 {
-        prescreen_top2_filters(pixels, w, h, bpp, allow_parallel)
-    } else {
-        Vec::new()
-    };
 
     let recon_len = h
         .checked_mul(row_bytes)
@@ -556,14 +421,8 @@ pub(crate) fn optimize_internal(
         Vec::new()
     };
     let mut prev_row_buf = vec![0u8; row_bytes];
-    let mut trial = if use_top2 {
-        RowBuf::new(row_bytes)
-    } else {
-        RowBuf::new(0)
-    };
-    let mut best = RowBuf::new(row_bytes);
+    let mut row_buf = RowBuf::new(row_bytes);
     let mut run_freq = [0u32; 256];
-    let track_run_freq = use_top2 || params.freq_tie;
 
     let filtered_cap = row_bytes
         .checked_add(1)
@@ -586,7 +445,7 @@ pub(crate) fn optimize_internal(
                 filtered.push(PngFilter::Up as u8);
                 filter_counts[PngFilter::Up.as_usize()] += 1;
                 filtered.resize(filtered.len() + row_bytes, 0);
-                if track_run_freq {
+                if params.freq_tie {
                     run_freq[0] = run_freq[0].saturating_add(row_bytes as u32);
                 }
                 if keep_recon {
@@ -602,7 +461,7 @@ pub(crate) fn optimize_internal(
                     for ch in 0..bpp {
                         let d = orig_row[ch].wrapping_sub(prev_row[ch]);
                         filtered.push(d);
-                        if track_run_freq {
+                        if params.freq_tie {
                             run_freq[d as usize] = run_freq[d as usize].saturating_add(1);
                         }
                     }
@@ -611,14 +470,14 @@ pub(crate) fn optimize_internal(
                     filtered.push(PngFilter::Sub as u8);
                     filter_counts[PngFilter::Sub.as_usize()] += 1;
                     filtered.extend_from_slice(&orig_row[..bpp]);
-                    if track_run_freq {
+                    if params.freq_tie {
                         for &b in &orig_row[..bpp] {
                             run_freq[b as usize] = run_freq[b as usize].saturating_add(1);
                         }
                     }
                     filtered.resize(filtered.len() + (row_bytes - bpp), 0);
                 }
-                if track_run_freq {
+                if params.freq_tie {
                     run_freq[0] = run_freq[0].saturating_add((row_bytes - bpp) as u32);
                 }
                 if keep_recon {
@@ -636,72 +495,40 @@ pub(crate) fn optimize_internal(
         } else {
             None
         };
-
-        let best_f = if use_top2 {
-            let candidates = &top2_filters[y];
-            let mut best_cost = f64::MAX;
-            let mut chosen = candidates[0];
-            for &f_idx in candidates {
-                let filter = PngFilter::ALL[f_idx as usize];
-                let cost = encode_row_lattice(
-                    filter,
-                    orig_row,
-                    orig_prev,
-                    prev_row,
-                    &run_freq,
-                    mask,
-                    y,
-                    w,
-                    bpp,
-                    has_alpha,
-                    &params,
-                    true,
-                    &mut trial,
-                );
-                if cost < best_cost {
-                    best_cost = cost;
-                    chosen = f_idx;
-                    std::mem::swap(&mut best, &mut trial);
-                }
-            }
-            chosen
+        let filter = if y == 0 {
+            PngFilter::Sub
         } else {
-            let filter = if y == 0 {
-                PngFilter::Sub
-            } else {
-                PngFilter::Average
-            };
-            encode_row_lattice(
-                filter,
-                orig_row,
-                orig_prev,
-                prev_row,
-                &run_freq,
-                mask,
-                y,
-                w,
-                bpp,
-                has_alpha,
-                &params,
-                false,
-                &mut best,
-            );
-            filter as u8
+            PngFilter::Average
         };
 
-        if track_run_freq {
+        encode_row_lattice(
+            filter,
+            orig_row,
+            orig_prev,
+            prev_row,
+            &run_freq,
+            mask,
+            y,
+            w,
+            bpp,
+            has_alpha,
+            &params,
+            &mut row_buf,
+        );
+
+        if params.freq_tie {
             for s in 0..256 {
-                run_freq[s] = run_freq[s].saturating_add(best.row_freq[s]);
+                run_freq[s] = run_freq[s].saturating_add(row_buf.row_freq[s]);
             }
         }
-        filter_counts[best_f as usize] += 1;
-        filtered.push(best_f);
-        filtered.extend_from_slice(&best.filtered);
+        filter_counts[filter.as_usize()] += 1;
+        filtered.push(filter as u8);
+        filtered.extend_from_slice(&row_buf.filtered);
 
         if keep_recon {
-            recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&best.pixels);
+            recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&row_buf.pixels);
         } else {
-            std::mem::swap(&mut prev_row_buf, &mut best.pixels);
+            std::mem::swap(&mut prev_row_buf, &mut row_buf.pixels);
         }
         progress((y + 1) as u32, height);
     }
