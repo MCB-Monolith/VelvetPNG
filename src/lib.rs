@@ -58,6 +58,7 @@ fn run_filter_pipeline<F: FnMut(u32, u32)>(
             output_layout,
             quality,
             &visual_mask,
+            allow_parallel,
             &mut progress,
         )
     }

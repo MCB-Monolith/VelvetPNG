@@ -5,11 +5,11 @@ use crate::error::Error;
 pub enum Preset {
     /// Bit-exact lossless optimization (quality 0).
     Lossless,
-    /// Near-lossless archival quality (quality 25).
+    /// Near-lossless archival quality on the `2Z` lattice with adaptive top-2 filtering (quality 25).
     Archival,
-    /// Balanced perceptual quality and size (quality 50).
+    /// Balanced perceptual quality and size on the `3Z` lattice with `Average` filtering (quality 50).
     Balanced,
-    /// Higher compression via wider deadzone, IGN micro-grain, and 2D leaky feedback (quality 80).
+    /// Higher compression on the nested dyadic `4Z`/`2Z` lattice with smooth deadzone (quality 80).
     Compact,
 }
 

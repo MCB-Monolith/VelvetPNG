@@ -1,6 +1,6 @@
-//! Lossy near-lossless perceptual optimization engine (`VelvetAvg`).
+//! Lossy near-lossless perceptual optimization engine (`VelvetLattice`).
 
-pub mod velvet_avg;
+pub mod velvet_lattice;
 
 use crate::config::PixelLayout;
 use crate::mask::VisualMask;
@@ -23,7 +23,7 @@ pub(crate) fn compute_zero_residual_pct(filtered: &[u8], row_bytes: usize, heigh
     crate::analyze_filtered_stream(filtered, row_bytes, height).1
 }
 
-/// Run the production optimization engine (`VelvetAvg`) on an 8-bit pixel buffer.
+/// Run the production optimization engine (`VelvetLattice`) on an 8-bit pixel buffer.
 pub fn optimize_pixels_lossy(
     pixels: &[u8],
     width: u32,
@@ -33,10 +33,10 @@ pub fn optimize_pixels_lossy(
     mask: &VisualMask,
     progress: &mut dyn FnMut(u32, u32),
 ) -> EngineOutput {
-    velvet_avg::optimize(pixels, width, height, layout, quality, mask, progress)
+    velvet_lattice::optimize(pixels, width, height, layout, quality, mask, progress)
 }
 
-/// Run `VelvetAvg` without retaining the full `reconstructed` image buffer in memory.
+/// Run `VelvetLattice` without retaining the full `reconstructed` image buffer in memory.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimize_pixels_lossy_filtered_only(
     pixels: &[u8],
@@ -45,10 +45,19 @@ pub(crate) fn optimize_pixels_lossy_filtered_only(
     layout: PixelLayout,
     quality: u8,
     mask: &VisualMask,
+    allow_parallel: bool,
     progress: &mut dyn FnMut(u32, u32),
 ) -> (Vec<u8>, [u32; 5]) {
-    let out = velvet_avg::optimize_internal(
-        pixels, width, height, layout, quality, mask, false, progress,
+    let out = velvet_lattice::optimize_internal(
+        pixels,
+        width,
+        height,
+        layout,
+        quality,
+        mask,
+        false,
+        allow_parallel,
+        progress,
     );
     (out.filtered, out.filter_counts)
 }

@@ -1,7 +1,7 @@
 mod common;
 
 use velvetpng::config::{OptimizeConfig, PixelLayout, Preset};
-use velvetpng::engine::velvet_avg;
+use velvetpng::engine::velvet_lattice;
 use velvetpng::mask::compute_visual_mask;
 use velvetpng::{
     optimize_png_bytes, optimize_png_bytes_sequential, optimize_raw_pixels,
@@ -11,7 +11,7 @@ use velvetpng::{
 use velvetpng::metadata::{ChunkPlacement, PreservedChunks, RawChunk};
 
 #[test]
-fn velvet_avg_is_strictly_deterministic_and_sequential_matches_default() {
+fn velvet_lattice_is_strictly_deterministic_and_sequential_matches_default() {
     for img in [
         common::portrait_skin_grain(256, 256), // 65,536 px -> triggers parallel VisualMask strips
         common::hair_edges_bokeh(320, 220),    // 70,400 px -> uneven final strip
@@ -143,8 +143,8 @@ fn visual_mask_strip_boundaries_are_consistent_and_bounded() {
         for &v in &mask.tolerance_scale {
             assert!((0.15..=1.0).contains(&v), "out-of-range mask value {v} on {w}x{h}");
         }
-        // Check VelvetAvg runs cleanly across strip-boundary heights without seams or panics.
-        let out = velvet_avg::optimize(
+        // Check VelvetLattice runs cleanly across strip-boundary heights without seams or panics.
+        let out = velvet_lattice::optimize(
             &img.pixels,
             w,
             h,

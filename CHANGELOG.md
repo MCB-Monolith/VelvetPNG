@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-30
+
+### Changed
+- **Replaced `VelvetAvg` with `VelvetLattice` (`src/engine/velvet_lattice.rs`):** Moved from continuous mask-scaled deadzone quantization + IGN dithering + 2D leaky error feedback + chroma coupling to shared discrete integer residual lattices that collapse Huffman symbol alphabets while keeping worst-case error strictly bounded and eliminating excess high-frequency grain:
+  - **`Archival` (`q = 25`, band `1..=35`):** `2Z` even-residual lattice (`strict MaxE <= 1`) with fast top-2 per-row adaptive PNG filter selection (5-filter SAD pre-screen + running-entropy scoring) and frequency-guided midpoint tie-breaking (`q < 25` keeps details below `edge_t` lossless `q_edge = 1`).
+  - **`Balanced` (`q = 50`, band `36..=65`):** `3Z` residual lattice (`strict MaxE <= 1`) with fixed `Average` filtering (`Sub` on row `0`; `q < 50` keeps details below `edge_t` lossless `q_edge = 1`).
+  - **`Compact` (`q = 80`, band `66..=100`):** Nested dyadic `4Z ⊂ 2Z` residual lattice (`strict MaxE <= 2`, `dz_smooth = 2.1`, `shadow_luma = 45.0`, `q_shadow = 2`, `freq_tie = true`) with `Average` filtering, tightening mid-textures (`0.30 <= m < mid_t`) and details (`m < 0.30`) strictly to `2Z` (`MaxE <= 1`). In smooth deep shadows (`luma < 45 && m >= mid_t`), `dz_cap = max(max_e, floor(dz_smooth))` suppresses `±2` speckle by allowing `±2 -> 0` deadzone snapping while keeping `|r| >= 3` on `2Z` (`MaxE <= 1` on nonzero shadow lattice steps).
+  - Preserved 1D lossless row bypass (`Up`/`Paeth`/`Sub`), degenerate width `<= 1` fallback, strict pinning of `alpha == 0`, `alpha == 255`, hidden RGB under `alpha == 0`, and non-transparent (`a > 0`) RGB bordering `alpha == 0` (`left`, `up`, and `up_left` under `Paeth`). Semi-transparent alpha (`1..=254`) snaps independently onto `2Z` (`base_q.min(2)`, `freq_tie = false`, `clamp(1, 254)`), never reading RGB luminance or shared RGB symbol frequencies.
+- **Parallel top-2 pre-screen:** Threaded `allow_parallel` from `src/lib.rs` through `src/engine/mod.rs` into `VelvetLattice::prescreen_top2_filters` (`>= 65,536` pixels when `parallel` is enabled; sequential APIs and batch workers remain strictly single-threaded per image).
+- **Tighter quality & compression on `eval_suite`:** `portrait_skin_grain` `Archival` `51.16 dB` (`MaxE 1`, `37.1%` saved), `Balanced` `49.91 dB` (`MaxE 1`, `41.9%`), `Compact` `46.38 dB` (`MaxE 2`, `55.3%`). `microtexture_pores` `Archival` drops from `69,768 -> 60,191 B` (`25.8%` saved, `MaxE 1`), `Compact` `48,035 -> 44,190 B` (`45.6%`, `MaxE 2`). `hair_edges_bokeh` `Archival` drops from `84,567 -> 61,437 B` (`28.3%`, `MaxE 1`).
+- **Documented trade-offs:** Because `Balanced` uses fixed `Average` while `Archival` uses adaptive `Top2`, `Balanced` can sit slightly above `Archival` on pure/near-pure smooth gradients (`hair_edges_bokeh`: `63,512` vs `61,437 B`; `studio_vignette_1080p`: `279,337` vs `181,342 B`). On `studio_vignette_1080p`, `Compact`'s `dz_smooth = 2.1` increases lag/shift to `(+0.646, +0.601) px` (`232,080 B`, `43.73 dB`, `MaxE 2`) and `Archival` `Top2` shows `(+0.117, +0.788) px` (`181,342 B`, `51.16 dB`, `MaxE 1`), while `Balanced` achieves `(+0.205, +0.091) px` (`MaxE 1`).
+
+### Removed
+- Removed `src/engine/velvet_avg.rs` (`VelvetAvg`, IGN dithering, 2D leaky error feedback, Weber scaling, and chroma-coupled rounding).
+
 ## [0.3.1] - 2026-12-28
 
 ### Fixed

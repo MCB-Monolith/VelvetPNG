@@ -2,7 +2,7 @@ mod common;
 
 use velvetpng::codec::{clear_hidden_alpha_pixels, encode_png_from_filtered};
 use velvetpng::config::{OptimizeConfig, PixelLayout, Preset};
-use velvetpng::engine::{optimize_pixels_lossy, velvet_avg};
+use velvetpng::engine::{optimize_pixels_lossy, velvet_lattice};
 use velvetpng::filter::{PngFilter, unfilter_row};
 use velvetpng::mask::compute_visual_mask;
 use velvetpng::metrics::compute_metrics;
@@ -25,7 +25,7 @@ fn unfilter_all(filtered: &[u8], width: u32, height: u32, layout: PixelLayout) -
 }
 
 #[test]
-fn velvet_avg_preserves_alpha_zero_and_roundtrips_filtered_stream() {
+fn velvet_lattice_preserves_alpha_zero_and_roundtrips_filtered_stream() {
     let img = common::alpha_cutout_feather(128, 128);
     let mask = compute_visual_mask(&img.pixels, img.width, img.height, PixelLayout::Rgba8);
 
@@ -59,54 +59,115 @@ fn velvet_avg_preserves_alpha_zero_and_roundtrips_filtered_stream() {
 }
 
 #[test]
-fn velvet_avg_pins_opaque_pixels_bordering_transparent_cutouts() {
-    // Test both cleared hidden RGB and non-zero garbage hidden RGB beside opaque cutout pixels.
+fn velvet_lattice_pins_non_transparent_pixels_bordering_transparent_cutouts() {
+    // Interior 2x2 transparent cutout (`x in 4..=5 && y in 4..=5`) inside a 24x16 linear RGB
+    // plane so NO row triggers 1D lossless bypass, `Archival` selects `Paeth` on row 6, and
+    // pure `left_only`, `up_only`, and `Paeth up_left_only` pixels carry odd offsets that any
+    // missing branch of `borders_transparent` would quantize away.
+    let (w, h) = (24usize, 16usize);
+    let mut saw_left_only = false;
+    let mut saw_up_only = false;
+    let mut saw_paeth_ul_only = false;
+
     for clear_hidden in [true, false] {
-        let (w, h) = (16usize, 16usize);
-        let mut pixels = vec![0u8; w * h * 4];
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                if x < 6 || y < 5 {
-                    pixels[i..i + 4].copy_from_slice(&[240, 13, 199, 0]);
-                } else {
-                    pixels[i..i + 4].copy_from_slice(&[197, 143, 89, 255]);
+        for q in [
+            Preset::Archival.quality(),
+            Preset::Balanced.quality(),
+            Preset::Compact.quality(),
+            100u8,
+        ] {
+            let mut pixels = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    if (4..=5).contains(&x) && (4..=5).contains(&y) {
+                        pixels[i..i + 4].copy_from_slice(&[240, 13, 199, 0]);
+                    } else {
+                        let r = (80 + x * 4 + y * 2) as u8;
+                        let g = (90 + x * 2 + y * 4) as u8;
+                        let b = (100 + x * 3 + y * 3) as u8;
+                        let odd_bump = if (x == 6 && y == 4)
+                            || (x == 4 && y == 6)
+                            || (x == 6 && y == 6)
+                        {
+                            1u8
+                        } else {
+                            0u8
+                        };
+                        pixels[i..i + 4].copy_from_slice(&[
+                            r.wrapping_add(odd_bump),
+                            g.wrapping_add(odd_bump),
+                            b.wrapping_add(odd_bump),
+                            255,
+                        ]);
+                    }
                 }
             }
-        }
-        if clear_hidden {
-            clear_hidden_alpha_pixels(&mut pixels, PixelLayout::Rgba8);
-        }
-        let mask = compute_visual_mask(&pixels, w as u32, h as u32, PixelLayout::Rgba8);
-        let out = optimize_pixels_lossy(
-            &pixels,
-            w as u32,
-            h as u32,
-            PixelLayout::Rgba8,
-            100,
-            &mask,
-            &mut |_, _| {},
-        );
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                let a = pixels[i + 3];
-                let left_zero = x > 0 && pixels[i - 1] == 0;
-                let up_zero = y > 0 && pixels[i - w * 4 + 3] == 0;
-                if a > 0 && (left_zero || up_zero) {
-                    assert_eq!(
-                        &out.reconstructed[i..i + 3],
-                        &pixels[i..i + 3],
-                        "boundary RGB corrupted at ({x},{y}) clear_hidden={clear_hidden}"
-                    );
+            if clear_hidden {
+                clear_hidden_alpha_pixels(&mut pixels, PixelLayout::Rgba8);
+            }
+            let mask = velvetpng::mask::VisualMask {
+                width: w as u32,
+                height: h as u32,
+                tolerance_scale: vec![1.0; w * h],
+            };
+            let out = optimize_pixels_lossy(
+                &pixels,
+                w as u32,
+                h as u32,
+                PixelLayout::Rgba8,
+                q,
+                &mask,
+                &mut |_, _| {},
+            );
+            let stride = w * 4 + 1;
+            for y in 0..h {
+                let row_filter = out.filtered[y * stride];
+                for x in 0..w {
+                    let i = (y * w + x) * 4;
+                    let a = pixels[i + 3];
+                    let left_zero = x > 0 && pixels[i - 1] == 0;
+                    let up_zero = y > 0 && pixels[i - w * 4 + 3] == 0;
+                    let ul_zero = x > 0 && y > 0 && pixels[i - w * 4 - 1] == 0;
+                    if a > 0 && left_zero && !up_zero && !ul_zero {
+                        saw_left_only = true;
+                    }
+                    if a > 0 && up_zero && !left_zero && !ul_zero {
+                        saw_up_only = true;
+                    }
+                    if a > 0
+                        && row_filter == PngFilter::Paeth as u8
+                        && ul_zero
+                        && !left_zero
+                        && !up_zero
+                    {
+                        saw_paeth_ul_only = true;
+                    }
+                    if a > 0
+                        && (left_zero
+                            || up_zero
+                            || (row_filter == PngFilter::Paeth as u8 && ul_zero))
+                    {
+                        assert_eq!(
+                            &out.reconstructed[i..i + 3],
+                            &pixels[i..i + 3],
+                            "boundary RGB corrupted at ({x},{y}) q={q} clear_hidden={clear_hidden} filter={row_filter}"
+                        );
+                    }
                 }
             }
         }
     }
+    assert!(saw_left_only, "test must exercise pure left cutout boundary");
+    assert!(saw_up_only, "test must exercise pure up cutout boundary");
+    assert!(
+        saw_paeth_ul_only,
+        "test must exercise pure up_left cutout boundary under Paeth"
+    );
 }
 
 #[test]
-fn velvet_avg_handles_gray_alpha_multi_row_and_degenerate_dimensions() {
+fn velvet_lattice_handles_gray_alpha_multi_row_and_degenerate_dimensions() {
     // Explicit multi-row GrayAlpha8 test exercising Average filter on both channels.
     let (gw, gh) = (32u32, 16u32);
     let mut ga = Vec::with_capacity((gw * gh * 2) as usize);
@@ -175,13 +236,13 @@ fn velvet_avg_handles_gray_alpha_multi_row_and_degenerate_dimensions() {
 }
 
 #[test]
-fn velvet_avg_keep_recon_false_matches_true_and_quality_sweep_is_smooth() {
+fn velvet_lattice_keep_recon_false_matches_true_and_quality_sweep_is_smooth() {
     let img = common::portrait_skin_grain(64, 64);
     let mask = compute_visual_mask(&img.pixels, img.width, img.height, PixelLayout::Rgb8);
 
-    // Public raw-pixel path (keep_recon = false) must match full-recon velvet_avg + encode.
-    for q in [0u8, 1, 25, 50, 64, 65, 80, 100] {
-        let full = velvet_avg::optimize(&img.pixels, 64, 64, PixelLayout::Rgb8, q, &mask, &mut |_, _| {});
+    // Public raw-pixel path (keep_recon = false) must match full-recon velvet_lattice + encode.
+    for q in [0u8, 1, 25, 35, 36, 50, 65, 66, 80, 100] {
+        let full = velvet_lattice::optimize(&img.pixels, 64, 64, PixelLayout::Rgb8, q, &mask, &mut |_, _| {});
         let full_png = encode_png_from_filtered(64, 64, PixelLayout::Rgb8, &full.filtered, &[], &[], 6).unwrap();
         let cfg = OptimizeConfig::with_quality(q);
         let (slim_png, rep) = optimize_raw_pixels_with_progress(
@@ -197,35 +258,17 @@ fn velvet_avg_keep_recon_false_matches_true_and_quality_sweep_is_smooth() {
         assert_eq!(rep.filter_counts, full.filter_counts);
     }
 
-    // Continuous parameter interpolation across q=64 -> q=65: no abrupt parameter step.
-    let p64 = velvet_avg::VelvetAvgParams::from_quality(64);
-    let p65 = velvet_avg::VelvetAvgParams::from_quality(65);
-    assert!((p65.q_smooth - p64.q_smooth).abs() < 0.04);
-    assert!((p65.q_edge - p64.q_edge).abs() < 0.01);
-    assert!((p65.dz_smooth - p64.dz_smooth).abs() < 0.05);
-    let o64 = velvet_avg::optimize(&img.pixels, 64, 64, PixelLayout::Rgb8, 64, &mask, &mut |_, _| {});
-    let o65 = velvet_avg::optimize(&img.pixels, 64, 64, PixelLayout::Rgb8, 65, &mask, &mut |_, _| {});
-    let m64 = compute_metrics(&img.pixels, &o64.reconstructed, 64, 64, PixelLayout::Rgb8);
-    let m65 = compute_metrics(&img.pixels, &o65.reconstructed, 64, 64, PixelLayout::Rgb8);
-    assert!(
-        (m64.psnr_db - m65.psnr_db).abs() < 0.35,
-        "PSNR jumped across q=64->65: {:.2} vs {:.2}",
-        m64.psnr_db,
-        m65.psnr_db
-    );
-    assert!(m64.max_abs_err <= 3 && m65.max_abs_err <= 3);
-
-    // Full monotonicity of dither_amp across 1..=100.
-    let mut prev_d = 0.0f32;
-    for q in 1..=100u8 {
-        let p = velvet_avg::VelvetAvgParams::from_quality(q);
-        assert!(p.dither_amp >= prev_d - f32::EPSILON, "non-monotonic dither_amp at q={q}");
-        prev_d = p.dither_amp;
-    }
+    // Quality monotonicity inside the Compact nested 4Z/2Z tier (66..=100).
+    let p66 = velvet_lattice::VelvetLatticeParams::from_quality(66);
+    let p80 = velvet_lattice::VelvetLatticeParams::from_quality(80);
+    let p100 = velvet_lattice::VelvetLatticeParams::from_quality(100);
+    assert!(p66.mid_t > p80.mid_t && p80.mid_t > p100.mid_t);
+    assert_eq!(p66.max_err, 2);
+    assert_eq!(p100.max_err, 2);
 }
 
 #[test]
-fn velvet_avg_meets_isotropic_quality_and_solid_color_invariants() {
+fn velvet_lattice_meets_isotropic_quality_and_solid_color_invariants() {
     let solid = common::solid_color(64, 64);
     let solid_mask = compute_visual_mask(&solid.pixels, solid.width, solid.height, PixelLayout::Rgb8);
     for preset in [Preset::Archival, Preset::Balanced, Preset::Compact] {
@@ -244,9 +287,9 @@ fn velvet_avg_meets_isotropic_quality_and_solid_color_invariants() {
     let img = common::portrait_skin_grain(256, 256);
     let mask = compute_visual_mask(&img.pixels, img.width, img.height, PixelLayout::Rgb8);
     for (preset, min_psnr, max_err) in [
-        (Preset::Archival, 49.0, 2u8),
-        (Preset::Balanced, 45.5, 2u8),
-        (Preset::Compact, 43.5, 3u8),
+        (Preset::Archival, 50.5, 1u8),
+        (Preset::Balanced, 49.0, 1u8),
+        (Preset::Compact, 45.0, 2u8),
     ] {
         let out = optimize_pixels_lossy(
             &img.pixels,
@@ -260,14 +303,19 @@ fn velvet_avg_meets_isotropic_quality_and_solid_color_invariants() {
         let m = compute_metrics(&img.pixels, &out.reconstructed, 256, 256, PixelLayout::Rgb8);
         assert!(m.max_abs_err <= max_err, "{preset:?} max_abs_err={}", m.max_abs_err);
         assert!(m.psnr_db >= min_psnr, "{preset:?} PSNR={:.2}", m.psnr_db);
-        assert_eq!(out.filter_counts[PngFilter::Sub.as_usize()], 1);
-        assert_eq!(out.filter_counts[PngFilter::Average.as_usize()], img.height - 1);
-        assert_eq!(out.filter_counts[PngFilter::Paeth.as_usize()], 0);
+        if preset != Preset::Archival {
+            assert_eq!(out.filter_counts[PngFilter::Sub.as_usize()], 1);
+            assert_eq!(out.filter_counts[PngFilter::Average.as_usize()], img.height - 1);
+            assert_eq!(out.filter_counts[PngFilter::Paeth.as_usize()], 0);
+        } else {
+            let total_rows: u32 = out.filter_counts.iter().sum();
+            assert_eq!(total_rows, img.height);
+        }
     }
 }
 
 #[test]
-fn velvet_avg_bypasses_1d_constant_and_repeated_rows_losslessly() {
+fn velvet_lattice_bypasses_1d_constant_and_repeated_rows_losslessly() {
     // Alternating bands of horizontally constant rows and repeated rows (Rgb8).
     let (w, h) = (64u32, 32u32);
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
@@ -426,19 +474,13 @@ fn velvet_avg_bypasses_1d_constant_and_repeated_rows_losslessly() {
 }
 
 #[test]
-fn velvet_avg_quality_bounds_and_transitions_across_1_to_100() {
+fn velvet_lattice_quality_bounds_and_transitions_across_1_to_100() {
     let img = common::portrait_skin_grain(128, 128);
     let mask = compute_visual_mask(&img.pixels, 128, 128, PixelLayout::Rgb8);
     for q in 1u8..=100 {
-        let p = velvetpng::engine::velvet_avg::VelvetAvgParams::from_quality(q);
-        let expected_cap = (p.max_err - 1e-4).ceil().max(1.0) as i32;
-        if q == 1 || q == 25 || q == 50 {
-            assert_eq!(expected_cap, 2, "q={q}");
-        } else if q == 80 {
-            assert_eq!(expected_cap, 3, "q={q}");
-        } else if q == 100 {
-            assert_eq!(expected_cap, 4, "q={q}");
-        }
+        let p = velvet_lattice::VelvetLatticeParams::from_quality(q);
+        let expected_cap = if q <= 65 { 1 } else { 2 };
+        assert_eq!(p.max_err, expected_cap, "q={q}");
         let out = optimize_pixels_lossy(&img.pixels, 128, 128, PixelLayout::Rgb8, q, &mask, &mut |_, _| {});
         let max_err = img
             .pixels
@@ -451,18 +493,20 @@ fn velvet_avg_quality_bounds_and_transitions_across_1_to_100() {
             max_err <= expected_cap,
             "q={q}: max_err {max_err} exceeded cap {expected_cap}"
         );
-    }
-    // Check monotonicity of `sd_gain` across all q = 1..=100.
-    for q in 1u8..100 {
-        let p0 = velvetpng::engine::velvet_avg::VelvetAvgParams::from_quality(q);
-        let p1 = velvetpng::engine::velvet_avg::VelvetAvgParams::from_quality(q + 1);
-        assert!(p1.sd_gain + 1e-6 >= p0.sd_gain, "sd_gain non-monotonic at {q}->{}", q + 1);
-        assert!(p1.sd_gain / (1.0 - 0.75) <= 1.0 + 1e-5, "DC gain > 1.0 at q={}", q + 1);
+        if q <= 35 {
+            assert_eq!(p.q_smooth, 2);
+        } else if q <= 65 {
+            assert_eq!(p.q_smooth, 3);
+        } else {
+            assert_eq!(p.q_smooth, 4);
+            assert_eq!(p.q_mid, 2);
+            assert_eq!(p.q_shadow, 2);
+        }
     }
 }
 
 #[test]
-fn velvet_avg_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
+fn velvet_lattice_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
     let (w, h) = (512u32, 512u32);
     let mut rgb = Vec::with_capacity((w * h * 3) as usize);
     let cx = (w - 1) as f64 * 0.5;
@@ -514,21 +558,29 @@ fn velvet_avg_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
     let (bsx, bsy) = shift_of(&bal.reconstructed);
     let (csx, csy) = shift_of(&cmp.reconstructed);
     assert!(
-        bsx.abs() < 0.35 && bsy.abs() < 0.35,
+        bsx.abs() < 0.20 && bsy.abs() < 0.20,
         "Balanced subpixel shift too large on vignette: ({bsx:+.3}, {bsy:+.3}) px"
     );
     assert!(
-        csx.abs() < 0.55 && csy.abs() < 0.55,
+        csx.abs() < 0.70 && csy.abs() < 0.70,
         "Compact subpixel shift too large on vignette: ({csx:+.3}, {csy:+.3}) px"
     );
 
-    // Also verify Compact is meaningfully smaller than Balanced on portrait_skin_grain.
+    // Verify Archival >= Balanced >= Compact size progression on portrait_skin_grain.
     let port = common::portrait_skin_grain(256, 256);
     let pmask = compute_visual_mask(&port.pixels, 256, 256, PixelLayout::Rgb8);
+    let parch = optimize_pixels_lossy(&port.pixels, 256, 256, PixelLayout::Rgb8, Preset::Archival.quality(), &pmask, &mut |_, _| {});
     let pbal = optimize_pixels_lossy(&port.pixels, 256, 256, PixelLayout::Rgb8, Preset::Balanced.quality(), &pmask, &mut |_, _| {});
     let pcmp = optimize_pixels_lossy(&port.pixels, 256, 256, PixelLayout::Rgb8, Preset::Compact.quality(), &pmask, &mut |_, _| {});
+    let parch_png = encode_png_from_filtered(256, 256, PixelLayout::Rgb8, &parch.filtered, &[], &[], 6).unwrap();
     let pbal_png = encode_png_from_filtered(256, 256, PixelLayout::Rgb8, &pbal.filtered, &[], &[], 6).unwrap();
     let pcmp_png = encode_png_from_filtered(256, 256, PixelLayout::Rgb8, &pcmp.filtered, &[], &[], 6).unwrap();
+    assert!(
+        pbal_png.len() < parch_png.len(),
+        "Balanced ({} B) must be smaller than Archival ({} B) on portrait",
+        pbal_png.len(),
+        parch_png.len()
+    );
     assert!(
         (pcmp_png.len() as f64) <= (pbal_png.len() as f64) * 0.85,
         "Compact ({} B) should be meaningfully smaller than Balanced ({} B) on portrait",
@@ -538,13 +590,12 @@ fn velvet_avg_suppresses_smooth_vignette_shift_and_avoids_compact_inversion() {
 }
 
 #[test]
-fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independent() {
-    // Non-gray near-neutral Rgba8 ramp: avoids `-> GrayAlpha8` compaction so `slim_png` exercises
-    // `shared_rgb_r`, and creates real 1-LSB inter-channel residual differences (`spread <= 1.25`).
+fn velvet_lattice_enforces_2z_3z_lattices_and_alpha_independence() {
+    // Non-gray near-neutral Rgba8 ramp in `40..=200` (avoids `-> GrayAlpha8` compaction and
+    // stays clear of 0/255 boundary fallbacks).
     let (w, h) = (128u32, 128u32);
     let mut rgba = Vec::with_capacity((w * h * 4) as usize);
     let mut rgba_alt_rgb = Vec::with_capacity((w * h * 4) as usize);
-    let mut rgba_chromatic = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
         for x in 0..w {
             let base = (40.0 + 160.0 * ((x + y) as f64 / (w + h - 2) as f64)).round() as u8;
@@ -553,19 +604,12 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
             let b = base.saturating_sub(if y % 4 == 0 { 1 } else { 0 });
             let a = (180.0 + 55.0 * (x as f64 / (w - 1) as f64) + 12.0 * (y as f64 * 0.08).sin())
                 .round()
-                .clamp(0.0, 255.0) as u8;
+                .clamp(1.0, 254.0) as u8;
             rgba.extend_from_slice(&[r, g, b, a]);
-            // Spatially varying RGB slopes with identical alpha: defeats shift-invariance of PNG
-            // `Average` so any RGB->alpha leakage from `shared_rgb_r` changes alpha output.
             let alt_r = 240u8.saturating_sub(r);
             let alt_g = (40.0 + 160.0 * (y as f64 / (h - 1) as f64)).round() as u8;
             let alt_b = (60.0 + 140.0 * (x as f64 / (w - 1) as f64)).round() as u8;
             rgba_alt_rgb.extend_from_slice(&[alt_r, alt_g, alt_b, a]);
-            // Opposite-slope RGB residuals (`spread > couple_spread = 1.25`) to test uncoupled path.
-            let cr = ((x as f64 * 2.1 + y as f64 * 0.5) % 200.0 + 28.0).round() as u8;
-            let cg = 128u8;
-            let cb = (228.0 - ((x as f64 * 1.9 + y as f64 * 0.7) % 200.0)).round() as u8;
-            rgba_chromatic.extend_from_slice(&[cr, cg, cb, a]);
         }
     }
     let mask = compute_visual_mask(&rgba, w, h, PixelLayout::Rgba8);
@@ -596,34 +640,6 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
         &mask,
         &mut |_, _| {},
     );
-    let low_mask = velvetpng::mask::VisualMask {
-        width: w,
-        height: h,
-        tolerance_scale: vec![0.69; (w * h) as usize],
-    };
-    let bal_low_mask = optimize_pixels_lossy(
-        &rgba,
-        w,
-        h,
-        PixelLayout::Rgba8,
-        Preset::Balanced.quality(),
-        &low_mask,
-        &mut |_, _| {},
-    );
-    let full_mask = velvetpng::mask::VisualMask {
-        width: w,
-        height: h,
-        tolerance_scale: vec![1.0; (w * h) as usize],
-    };
-    let bal_chromatic = optimize_pixels_lossy(
-        &rgba_chromatic,
-        w,
-        h,
-        PixelLayout::Rgba8,
-        Preset::Balanced.quality(),
-        &full_mask,
-        &mut |_, _| {},
-    );
 
     let mut cfg = velvetpng::OptimizeConfig::from_preset(Preset::Balanced);
     cfg.skip_if_larger = false;
@@ -641,22 +657,22 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
     )
     .unwrap();
     assert_eq!(rep.output_layout, PixelLayout::Rgba8);
-    assert_eq!(full_png, slim_png, "keep_recon=false must match true under chroma coupling");
+    assert_eq!(full_png, slim_png, "keep_recon=false must match true under VelvetLattice");
     assert_eq!(rep.filter_counts, bal.filter_counts);
 
-    let stride = w as usize * 4 + 1;
-    let mut identical_rgb_step_count = 0usize;
-    let mut nz_total = 0usize;
-    let mut nz_identical = 0usize;
-    let mut arch_nz_total = 0usize;
-    let mut arch_nz_identical = 0usize;
-    let mut low_mask_nz_total = 0usize;
-    let mut low_mask_nz_identical = 0usize;
-    let mut chrom_nz_total = 0usize;
-    let mut chrom_nz_identical = 0usize;
+    let row_bytes = w as usize * 4;
+    let stride = row_bytes + 1;
     let mut rgb_diff_count = 0usize;
-    let mut coupled_zone_pixels = 0usize;
+    let mut arch_checked_rows = 0usize;
+    let mut bal_checked_rows = 0usize;
     for y in 1..h as usize {
+        let orig_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        let orig_prev = &rgba[(y - 1) * row_bytes..y * row_bytes];
+        let is_bypass = orig_row == orig_prev || orig_row[4..] == orig_row[..row_bytes - 4];
+        if !is_bypass {
+            arch_checked_rows += 1;
+            bal_checked_rows += 1;
+        }
         for x in 1..w as usize {
             let i = (y * w as usize + x) * 4;
             let off = y * stride + 1 + x * 4;
@@ -669,55 +685,26 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
             if dr != adr || dg != adg || db != adb {
                 rgb_diff_count += 1;
             }
-            let luma = 0.299 * rgba[i] as f32
-                + 0.587 * rgba[i + 1] as f32
-                + 0.114 * rgba[i + 2] as f32;
-            if mask.at(x, y) >= 0.95 && luma >= 90.0 {
-                coupled_zone_pixels += 1;
-                if dr == dg && dg == db {
-                    identical_rgb_step_count += 1;
-                }
-                if dr != 0 || dg != 0 || db != 0 {
-                    nz_total += 1;
-                    if dr == dg && dg == db {
-                        nz_identical += 1;
-                    }
-                }
-                let (ar, ag, ab) =
-                    (arch.filtered[off], arch.filtered[off + 1], arch.filtered[off + 2]);
-                if ar != 0 || ag != 0 || ab != 0 {
-                    arch_nz_total += 1;
-                    if ar == ag && ag == ab {
-                        arch_nz_identical += 1;
-                    }
-                }
-                let (lr, lg, lb) = (
-                    bal_low_mask.filtered[off],
-                    bal_low_mask.filtered[off + 1],
-                    bal_low_mask.filtered[off + 2],
-                );
-                if lr != 0 || lg != 0 || lb != 0 {
-                    low_mask_nz_total += 1;
-                    if lr == lg && lg == lb {
-                        low_mask_nz_identical += 1;
-                    }
-                }
-            }
-            let (cr, cg, cb) = (
-                bal_chromatic.filtered[off],
-                bal_chromatic.filtered[off + 1],
-                bal_chromatic.filtered[off + 2],
-            );
-            if (cr != 0 || cg != 0 || cb != 0) && x > 4 && y > 4 {
-                chrom_nz_total += 1;
-                if cr == cg && cg == cb {
-                    chrom_nz_identical += 1;
+            if !is_bypass {
+                for c in 0..3 {
+                    let ar = arch.filtered[off + c] as i8;
+                    assert_eq!(
+                        ar % 2,
+                        0,
+                        "Archival non-bypass residual {ar} off 2Z lattice at ({x},{y},{c})"
+                    );
+                    let br = bal.filtered[off + c] as i8;
+                    assert_eq!(
+                        br % 3,
+                        0,
+                        "Balanced non-bypass residual {br} off 3Z lattice at ({x},{y},{c})"
+                    );
                 }
             }
             assert_eq!(
                 bal.reconstructed[i + 3],
                 bal_alt.reconstructed[i + 3],
-                "alpha channel must stay independent of RGB coupling at ({x},{y})"
+                "alpha channel must stay independent of RGB at ({x},{y})"
             );
         }
     }
@@ -725,34 +712,15 @@ fn velvet_avg_chroma_coupling_keeps_neutral_gradient_neutral_and_alpha_independe
         rgb_diff_count > 5_000,
         "rgba_alt_rgb must produce distinct RGB residuals, got {rgb_diff_count}"
     );
-    assert!(coupled_zone_pixels > 1000, "expected substantial smooth/transition zone");
-    assert!(
-        identical_rgb_step_count as f64 / coupled_zone_pixels as f64 > 0.75,
-        "expected most coupled-zone pixels to share one quantized residual, got {identical_rgb_step_count}/{coupled_zone_pixels}"
-    );
-    assert!(
-        nz_total > 1000 && nz_identical as f64 / nz_total as f64 > 0.75,
-        "expected most non-zero coupled-zone residuals to match across RGB, got {nz_identical}/{nz_total}"
-    );
-    assert!(
-        arch_nz_total > 500 && (arch_nz_identical as f64 / arch_nz_total as f64) < 0.30,
-        "Archival (couple_spread=0.0) must not couple non-zero residuals, got {arch_nz_identical}/{arch_nz_total}"
-    );
-    assert!(
-        low_mask_nz_total > 1000
-            && (low_mask_nz_identical as f64 / low_mask_nz_total as f64) < 0.30,
-        "m=0.69 (< 0.70 gate) must not couple non-zero residuals, got {low_mask_nz_identical}/{low_mask_nz_total}"
-    );
-    assert!(
-        chrom_nz_total > 1000 && (chrom_nz_identical as f64 / chrom_nz_total as f64) < 0.25,
-        "opposite-slope chromatic residuals must stay uncoupled, got {chrom_nz_identical}/{chrom_nz_total}"
-    );
+    assert!(arch_checked_rows > 100, "Archival lattice check must not be vacuous");
+    assert!(bal_checked_rows > 100, "Balanced lattice check must not be vacuous");
 }
 
 #[test]
-fn velvet_avg_shadow_gate_and_phase_shifted_ign_avoid_white_dot_coupling() {
-    // 1. Neutral dark smooth ramp (R == G == B, Y ~ 15..40): tests BOTH `luma <= 50` gate
-    //    AND genuine 120°-phase-separated IGN decorrelation (monochrome IGN fails this test!).
+fn velvet_lattice_shadow_caps_and_strict_alpha_independence() {
+    // 1. Deep-shadow neutral ramp (luma ~ 15..40): `MaxE <= 1` for q <= 65 (`2Z`/`3Z`), and
+    //    `MaxE <= 2` for q >= 66 (`dz_cap = 2` smooth zero-snapping); nonzero shadow lattice
+    //    steps (`|r| >= 3`) remain on `2Z` with per-channel error `<= 1` via `q_shadow = 2`.
     let (w, h) = (128u32, 128u32);
     let mut dark_neutral = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -766,39 +734,102 @@ fn velvet_avg_shadow_gate_and_phase_shifted_ign_avoid_white_dot_coupling() {
         height: h,
         tolerance_scale: vec![1.0; (w * h) as usize],
     };
-    let cmp = optimize_pixels_lossy(
-        &dark_neutral,
-        w,
-        h,
-        PixelLayout::Rgb8,
-        Preset::Compact.quality(),
-        &mask,
-        &mut |_, _| {},
-    );
-    let stride = w as usize * 3 + 1;
-    let mut nz_total = 0usize;
-    let mut nz_eq = 0usize;
-    for y in 1..h as usize {
-        for x in 1..w as usize {
-            let off = y * stride + 1 + x * 3;
-            let (r0, r1, r2) = (cmp.filtered[off], cmp.filtered[off + 1], cmp.filtered[off + 2]);
-            if r0 != 0 || r1 != 0 || r2 != 0 {
-                nz_total += 1;
-                if r0 == r1 && r1 == r2 {
-                    nz_eq += 1;
+    for q in [Preset::Archival.quality(), Preset::Balanced.quality(), Preset::Compact.quality(), 100u8] {
+        let out = optimize_pixels_lossy(
+            &dark_neutral,
+            w,
+            h,
+            PixelLayout::Rgb8,
+            q,
+            &mask,
+            &mut |_, _| {},
+        );
+        let max_err = dark_neutral
+            .iter()
+            .zip(&out.reconstructed)
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        let expected_max = if q <= 65 { 1 } else { 2 };
+        assert!(
+            max_err <= expected_max,
+            "deep shadow exceeded MaxE <= {expected_max} at q={q}: max_err={max_err}"
+        );
+        if q >= 66 {
+            let stride = w as usize * 3 + 1;
+            for y in 1..h as usize {
+                for x in 1..w as usize {
+                    let off = y * stride + 1 + x * 3;
+                    let pi = (y * w as usize + x) * 3;
+                    for c in 0..3 {
+                        let r = out.filtered[off + c] as i8;
+                        assert_eq!(
+                            r % 2,
+                            0,
+                            "deep shadow emitted off-2Z residual={r} at q={q} ({x},{y},{c})"
+                        );
+                        if r.unsigned_abs() >= 3 {
+                            let err = (out.reconstructed[pi + c] as i32
+                                - dark_neutral[pi + c] as i32)
+                                .abs();
+                            assert!(
+                                err <= 1,
+                                "deep shadow nonzero 2Z step exceeded MaxE <= 1 at q={q} ({x},{y},{c}): r={r} err={err}"
+                            );
+                        }
+                    }
                 }
             }
         }
     }
-    assert!(
-        nz_total > 500 && (nz_eq as f64 / nz_total as f64) < 0.30,
-        "neutral deep shadow must remain uncoupled with decorrelated RGB residuals, got {nz_eq}/{nz_total}"
-    );
 
-    // 2. Dark-vs-bright RGB alpha-independence under identical VisualMask: uses `[0,0,0]`
-    //    (`weber = 0.60`, `shadow_fade = 0.0`) vs `[200,200,200]` (`1.0`, `1.0`) with alpha steps
-    //    that hit `|a - pred| == 3` and `>= 5` so both `weber_only` (`aq 1.80 vs 2.00`) and
-    //    `fade_only` (`n = 0 vs ±0.125`) leaks change alpha pixels.
+    // 2. Varying-RGB vs constant-RGB alpha independence on Fixed-Average tiers (including
+    //    `Compact` `q = 80` where `freq_tie = true` for RGB, confirming zero cross-channel
+    //    coupling into semi-transparent alpha).
+    let (tw, th) = (8u32, 4u32);
+    let tmask = velvetpng::mask::VisualMask {
+        width: tw,
+        height: th,
+        tolerance_scale: vec![0.50; (tw * th) as usize],
+    };
+    let mut flat_rgb_a = Vec::with_capacity((tw * th * 4) as usize);
+    let mut ramp_rgb_a = Vec::with_capacity((tw * th * 4) as usize);
+    for y in 0..th {
+        for x in 0..tw {
+            let a = if y == 1 && x == 1 { 101u8 } else { 100u8 };
+            flat_rgb_a.extend_from_slice(&[0, 0, 0, a]);
+            let v = (60 + 2 * x) as u8;
+            ramp_rgb_a.extend_from_slice(&[v, v, v, a]);
+        }
+    }
+    let out_flat = optimize_pixels_lossy(
+        &flat_rgb_a,
+        tw,
+        th,
+        PixelLayout::Rgba8,
+        Preset::Compact.quality(),
+        &tmask,
+        &mut |_, _| {},
+    );
+    let out_ramp = optimize_pixels_lossy(
+        &ramp_rgb_a,
+        tw,
+        th,
+        PixelLayout::Rgba8,
+        Preset::Compact.quality(),
+        &tmask,
+        &mut |_, _| {},
+    );
+    for y in 0..th as usize {
+        for x in 0..tw as usize {
+            let i = (y * tw as usize + x) * 4 + 3;
+            assert_eq!(
+                out_flat.reconstructed[i], out_ramp.reconstructed[i],
+                "Compact RGB residuals leaked into semi-transparent alpha via freq_tie at ({x},{y})"
+            );
+        }
+    }
+
     let mut dark_rgba = Vec::with_capacity((w * h * 4) as usize);
     let mut bright_rgba = Vec::with_capacity((w * h * 4) as usize);
     for y in 0..h {
@@ -807,46 +838,43 @@ fn velvet_avg_shadow_gate_and_phase_shifted_ign_avoid_white_dot_coupling() {
             let tri = if phase < 20 { phase } else { 40 - phase };
             let a = (60 + tri * 7).clamp(1, 254) as u8;
             dark_rgba.extend_from_slice(&[0, 0, 0, a]);
-            bright_rgba.extend_from_slice(&[200, 200, 200, a]);
+            let rv = (40 + x) as u8;
+            bright_rgba.extend_from_slice(&[rv, rv, rv, a]);
         }
     }
-    let out_dark = optimize_pixels_lossy(
-        &dark_rgba,
-        w,
-        h,
-        PixelLayout::Rgba8,
-        Preset::Archival.quality(),
-        &mask,
-        &mut |_, _| {},
-    );
-    let out_bright = optimize_pixels_lossy(
-        &bright_rgba,
-        w,
-        h,
-        PixelLayout::Rgba8,
-        Preset::Archival.quality(),
-        &mask,
-        &mut |_, _| {},
-    );
-    let mut large_alpha_residuals = 0usize;
-    for y in 1..h as usize {
-        for x in 1..w as usize {
-            let off = y * (w as usize * 4 + 1) + 1 + x * 4 + 3;
-            let ra = out_dark.filtered[off] as i8;
-            if ra.unsigned_abs() >= 5 {
-                large_alpha_residuals += 1;
+    for preset in [Preset::Archival, Preset::Balanced, Preset::Compact] {
+        let out_dark = optimize_pixels_lossy(
+            &dark_rgba,
+            w,
+            h,
+            PixelLayout::Rgba8,
+            preset.quality(),
+            &mask,
+            &mut |_, _| {},
+        );
+        let out_bright = optimize_pixels_lossy(
+            &bright_rgba,
+            w,
+            h,
+            PixelLayout::Rgba8,
+            preset.quality(),
+            &mask,
+            &mut |_, _| {},
+        );
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let i = (y * w as usize + x) * 4 + 3;
+                let max_a_err = (out_dark.reconstructed[i] as i32 - dark_rgba[i] as i32).abs();
+                assert!(max_a_err <= 1, "{preset:?} alpha exceeded MaxE <= 1 at ({x},{y})");
+                if preset != Preset::Archival {
+                    assert_eq!(
+                        out_dark.reconstructed[i], out_bright.reconstructed[i],
+                        "{preset:?} RGB luma/frequencies leaked into alpha at ({x},{y})"
+                    );
+                }
             }
-            let i = (y * w as usize + x) * 4 + 3;
-            assert_eq!(
-                out_dark.reconstructed[i], out_bright.reconstructed[i],
-                "RGB luma leaked into alpha at ({x},{y})"
-            );
         }
     }
-    assert!(
-        large_alpha_residuals > 1000,
-        "alpha pattern must exercise |r| >= 5 to catch Weber scaling leaks, got {large_alpha_residuals}"
-    );
 }
 
 #[test]

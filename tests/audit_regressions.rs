@@ -5,7 +5,7 @@ use std::process::Command;
 
 use velvetpng::codec::{decode_png, encode_png_from_filtered};
 use velvetpng::config::{OptimizeConfig, PixelLayout, Preset};
-use velvetpng::engine::velvet_avg;
+use velvetpng::engine::velvet_lattice;
 use velvetpng::mask::compute_visual_mask;
 use velvetpng::metadata::{ChunkPlacement, PNG_SIGNATURE, RawChunk, filter_chunks_for_output, parse_and_validate_chunks};
 use velvetpng::metrics::compute_metrics;
@@ -163,12 +163,12 @@ fn engine_quality_zero_is_lossless_and_quality_100_stays_bounded() {
     }
     let mask = compute_visual_mask(&pixels, 32, 32, PixelLayout::Rgb8);
 
-    let out_q0 = velvet_avg::optimize(&pixels, 32, 32, PixelLayout::Rgb8, 0, &mask, &mut |_, _| {});
+    let out_q0 = velvet_lattice::optimize(&pixels, 32, 32, PixelLayout::Rgb8, 0, &mask, &mut |_, _| {});
     assert_eq!(out_q0.reconstructed, pixels);
 
-    let out_q100 = velvet_avg::optimize(&pixels, 32, 32, PixelLayout::Rgb8, 100, &mask, &mut |_, _| {});
+    let out_q100 = velvet_lattice::optimize(&pixels, 32, 32, PixelLayout::Rgb8, 100, &mask, &mut |_, _| {});
     let m = compute_metrics(&pixels, &out_q100.reconstructed, 32, 32, PixelLayout::Rgb8);
-    assert!(m.max_abs_err <= 4, "velvet_avg q=100 exceeded max_abs_err=4: {}", m.max_abs_err);
+    assert!(m.max_abs_err <= 2, "velvet_lattice q=100 exceeded max_abs_err=2: {}", m.max_abs_err);
 }
 
 #[test]
