@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-30
+
+### Changed
+- **Zero-deadzone odd residual lattices and IGN-ramped shadow protection (`src/engine/velvet_lattice.rs`):** Eliminated frequency-guided midpoint tie-breaking (`freq_tie`) and smooth-zone deadzone clipping (`dz_smooth`), which snapped `r = +1 -> 0` on `2Z` (`Archival`) and clipped subtle film grain into flat plateaus with steep steps on `4Z` (`Compact`). Odd lattices (`3Z`, `5Z`) have no equidistant midpoint ties, removing tie-snap bias and preserving natural grain variance across all presets:
+  - **`Archival` (`q = 25`, band `1..=35`):** Switched from `2Z` + `freq_tie` to zero-deadzone `3Z` (`strict MaxE <= 1`) with wider detail protection (`edge_t`: `0.85 -> 0.65 -> 0.36`, `hair_edges_bokeh` `DetEx 99.0%` / `DetMAE 0.010`, `microtexture_pores` `DetEx 82.5%` / `DetMAE 0.175`) and IGN-ramped lossless deep-shadow protection (`q_shadow = 1` for `luma <= 45.0`, blending smoothly to `3Z` over `45.0..65.0`). Trade-off: larger archival files on dark scenes in exchange for bit-exact deep shadows and zero tie-snap shift (`studio_vignette_1080p` shift drops from `(+0.542, +0.475)` to `(+0.205, +0.093) px`).
+  - **`Balanced` (`q = 50`, band `36..=65`):** Unchanged `3Z` zero-deadzone isotropic `Average` (`edge_t`: `0.35 -> 0.30 -> 0.25`, `strict MaxE <= 1`).
+  - **`Compact` (`q = 80`, band `66..=100`):** Switched from `4Z`/`2Z` + `dz_smooth = 2.1` + `freq_tie` to zero-deadzone `5Z`/`3Z`/`1Z` (`strict MaxE <= 2`, `mid_t`: `0.85 -> 0.55 -> 0.35`, `edge_t`: `0.25 -> 0.22 -> 0.18`) with IGN-ramped shadow protection (`q_shadow = 3`, `MaxE <= 1` for `luma <= 40.0`, blending smoothly to `5Z` over `40.0..72.0`). Cuts `studio_vignette_1080p` shift from `(+0.646, +0.601)` to `(+0.395, +0.283) px` while increasing savings from `23.8%` to `25.9%` (`225,649 B`); on `portrait_skin_grain`, `Bias` improves from `-0.060` to `-0.012`.
+- **Removed `freq_tie`, `dz_smooth`, `shadow_luma`, and rolling `[u32; 256]` histograms from `VelvetLattice`:** Replaced `VelvetLatticeParams::{dz_smooth, shadow_luma, freq_tie}` with `{shadow_lo, shadow_hi}`. Semi-transparent alpha (`1..=254`) remains strictly independent on `2Z` (`clamp(1, 254)`, `MaxE <= 1`), never reading RGB luminance or shadow IGN transitions.
+- **Updated `tests/engine_invariants.rs`:** Verified `3Z`/`5Z` odd-lattice bounds (including nonzero `3Z`/`5Z` residual counts), IGN transition ramps (`45..65` on `Archival`, `40..72` on `Compact`) with exact integer BT.601 `luma_milli` boundary checks (`RGB(45,45,45)`, `RGB(56,46,11)`, `RGB(10,58,26)`), bit-exact `Archival` deep shadows (`err == 0` for `luma <= 45.0`), `Compact` `q_shadow = 3` (`3Z`, `err <= 1` for `luma <= 40.0`), strict isotropic `Average` filter counts across all three presets (removing the stale `if preset != Preset::Archival` branch), and non-vacuous alpha independence on all three presets (`m = 0.85`).
+
+### Removed
+- Removed `VelvetLatticeParams::dz_smooth`, `VelvetLatticeParams::shadow_luma`, `VelvetLatticeParams::freq_tie`, and per-row/running symbol-frequency tracking from `src/engine/velvet_lattice.rs`.
+
 ## [0.4.1] - 2026-12-30
 
 ### Fixed

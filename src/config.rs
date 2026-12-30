@@ -5,11 +5,11 @@ use crate::error::Error;
 pub enum Preset {
     /// Bit-exact lossless optimization (quality 0).
     Lossless,
-    /// Near-lossless archival quality on the `2Z` isotropic `Average` lattice with active detail protection (quality 25).
+    /// Near-lossless archival quality on the zero-deadzone `3Z` isotropic `Average` lattice with lossless deep-shadow protection (quality 25).
     Archival,
-    /// Balanced perceptual quality and size on the `3Z` isotropic `Average` lattice with active detail protection (quality 50).
+    /// Balanced perceptual quality and size on the zero-deadzone `3Z` isotropic `Average` lattice with active detail protection (quality 50).
     Balanced,
-    /// Higher compression on the nested `4Z`/`2Z`/`1Z` isotropic `Average` lattice with smooth deadzone (quality 80).
+    /// Higher compression on the zero-deadzone `5Z`/`3Z`/`1Z` isotropic `Average` lattice with IGN-ramped shadow protection (quality 80).
     Compact,
 }
 

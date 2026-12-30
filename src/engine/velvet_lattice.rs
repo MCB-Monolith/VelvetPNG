@@ -1,32 +1,37 @@
-//! Isotropic Discrete-Lattice Mask-Adaptive `Average`-DPCM Engine (`VelvetLattice`).
+//! Isotropic Zero-Deadzone Odd-Lattice Mask-Adaptive `Average`-DPCM Engine (`VelvetLattice`).
 //!
 //! Operates in continuous 8-bit truecolor (`Gray8`, `GrayAlpha8`, `Rgb8`, `Rgba8`) without
 //! palette quantization, combining strictly isotropic 2D PNG `Average` filtering (`Sub` on row `0`)
-//! with shared discrete integer residual lattices and **always-active `VisualMask` detail
-//! protection (`q_edge = 1`, `edge_t > 0.15`) across every lossy quality `1..=100`**:
+//! with **odd integer residual lattices (`3Z`, `5Z`), zero deadzone clipping, zero
+//! frequency-guided tie-breaking bias, and always-active `VisualMask` detail protection
+//! (`q_edge = 1`, `edge_t > 0.15`) across every lossy quality `1..=100`**:
 //!
-//! - **`q = 1..=35` (`Archival` = `25`)**: `2Z` even-residual lattice (`strict MaxE <= 1`,
-//!   `freq_tie = true`). Sharp details below `edge_t` (`0.85` at `1` → `0.55` at `25` → `0.35`
-//!   at `35`) stay bit-exact lossless (`q_edge = 1`).
-//! - **`q = 36..=65` (`Balanced` = `50`)**: `3Z` residual lattice (`strict MaxE <= 1`). Sharp
-//!   details below `edge_t` (`0.35` at `36` → `0.30` at `50` → `0.25` at `65`) stay bit-exact
-//!   lossless (`q_edge = 1`).
-//! - **`q = 66..=100` (`Compact` = `80`)**: Nested dyadic `4Z ⊂ 2Z ⊂ 1Z` residual lattice
-//!   (`strict MaxE <= 2`, `dz_smooth = 2.1`, `shadow_luma = 45.0`, `q_shadow = 2`,
-//!   `freq_tie = true`). Sharp details below `edge_t` (`0.25` at `66` → `0.22` at `80` → `0.18`
-//!   at `100`) stay bit-exact lossless (`q_edge = 1`); mid-textures (`edge_t <= m < mid_t`,
-//!   where `mid_t` ramps `0.85` at `66` → `0.55` at `80` → `0.35` at `100`) use `2Z` (`MaxE <= 1`);
-//!   smooth deep shadows (`luma < 45 && m >= mid_t`) allow `±2 -> 0` deadzone zero-snapping up to
-//!   `dz_cap = max(max_e, floor(dz_smooth))` while keeping `|r| >= 3` on `2Z` (`MaxE <= 1`).
+//! Odd lattices have no equidistant midpoint ties (`|r_lo - o| != |r_hi - o|`), eliminating
+//! systematic `r = +1 -> 0` tie-snap bias and subpixel shift while preserving natural film grain
+//! variance across smooth gradients and deep shadows.
+//!
+//! - **`q = 1..=35` (`Archival` = `25`)**: `3Z` residual lattice (`strict MaxE <= 1`) with wide
+//!   lossless detail protection (`edge_t`: `0.85` at `1` → `0.65` at `25` → `0.36` at `35`) and
+//!   IGN-ramped lossless deep-shadow protection (`q_shadow = 1` for `luma <= 45.0`, transitioning
+//!   smoothly to `3Z` over `45.0..65.0`).
+//! - **`q = 36..=65` (`Balanced` = `50`)**: `3Z` residual lattice (`strict MaxE <= 1`) with active
+//!   detail protection (`edge_t`: `0.35` at `36` → `0.30` at `50` → `0.25` at `65`).
+//! - **`q = 66..=100` (`Compact` = `80`)**: Nested `5Z`/`3Z`/`1Z` residual lattice (`strict
+//!   MaxE <= 2`, zero deadzone). Sharp details below `edge_t` (`0.25` at `66` → `0.22` at `80` →
+//!   `0.18` at `100`) stay bit-exact lossless (`q_edge = 1`); mid-textures (`edge_t <= m < mid_t`,
+//!   where `mid_t` ramps `0.85` at `66` → `0.55` at `80` → `0.35` at `100`) use `3Z` (`MaxE <= 1`);
+//!   smooth deep shadows ramp smoothly from `q_shadow = 3` (`luma <= 40.0`, `MaxE <= 1`) to `5Z`
+//!   over `40.0..72.0` via deterministic Interleaved Gradient Noise (IGN) threshold modulation so
+//!   there is no visible luminance seam.
 //! - **Lossless 1D row bypass**: On `y >= 1`, exact duplicate rows emit `Up` (all zeros) and
 //!   horizontally constant rows emit `Paeth` (when `prev_row` is also horizontally constant) or
 //!   `Sub` (fallback when `prev_row` varies horizontally).
 //! - **Alpha & cutout-boundary protection**: Strictly pins `x == 0`, `alpha == 0`, `alpha == 255`,
 //!   hidden RGB under `alpha == 0`, and non-transparent (`a > 0`) RGB pixels bordering `alpha == 0`
-//!   (`left` or `up`). On non-bypass rows, semi-transparent alpha (`1..=254`) snaps onto `2Z`
-//!   (`clamp(1, 254)`, `dz_smooth = 0.0`, `freq_tie = false`, `MaxE <= 1`) without consulting RGB
-//!   luminance or shared RGB symbol frequencies (it still consults `VisualMask` `edge_t` where
-//!   `q_edge = 1`, and 1D lossless bypass checks full-row RGB+A equality/constancy).
+//!   (`left` or `up`). On non-bypass rows, semi-transparent alpha (`1..=254`) snaps independently
+//!   onto `2Z` (`clamp(1, 254)`, `MaxE <= 1`) without consulting RGB luminance or shadow IGN
+//!   (it still consults `VisualMask` `edge_t` where `q_edge = 1`, and 1D lossless bypass checks
+//!   full-row RGB+A equality/constancy).
 
 use crate::config::PixelLayout;
 use crate::engine::{EngineOutput, compute_zero_residual_pct};
@@ -46,41 +51,38 @@ pub struct VelvetLatticeParams {
     pub edge_t: f32,
     /// VisualMask threshold at or above which `q_smooth` applies.
     pub mid_t: f32,
-    /// Zero-residual deadzone half-width applied on smooth pixels (`0.0` disables).
-    pub dz_smooth: f32,
-    /// Luminance threshold below which step is capped at `q_shadow` (`0.0` disables).
-    pub shadow_luma: f32,
-    /// Maximum lattice step permitted in deep shadows (`luma < shadow_luma`). Smooth-zone
-    /// deadzone zero-snapping still permits up to `floor(dz_smooth)` error when `is_smooth` is true.
+    /// Lower luminance bound below which `q_shadow` strictly applies (`0.0` with `shadow_hi == 0.0` disables).
+    pub shadow_lo: f32,
+    /// Upper luminance bound at or above which the base lattice step applies.
+    /// Between `shadow_lo` and `shadow_hi`, IGN smoothly blends between `q_shadow` and `base_q`.
+    pub shadow_hi: f32,
+    /// Lattice step used in deep shadows (`luma <= shadow_lo`).
     pub q_shadow: i32,
-    /// Break exact midpoint ties toward the higher-frequency (or smaller-magnitude) residual.
-    pub freq_tie: bool,
-    /// Worst-case per-channel reconstruction error bound (`(q_smooth / 2).max(dz_smooth.floor() as i32)`).
+    /// Worst-case per-channel reconstruction error bound (`q_smooth / 2`).
     pub max_err: i32,
 }
 
 impl VelvetLatticeParams {
-    /// Map `quality` in `1..=100` onto monotonically non-increasing `edge_t` and discrete
-    /// nested residual lattice parameters with active detail protection on every quality value.
+    /// Map `quality` in `1..=100` onto monotonically non-increasing `edge_t` and zero-deadzone
+    /// odd residual lattice parameters with active detail protection on every quality value.
     pub fn from_quality(quality: u8) -> Self {
         let q = quality.clamp(1, 100);
         if q <= 35 {
-            // 0.85 (q=1) -> 0.55 (Archival q=25) -> 0.35 (q=35)
+            // 0.85 (q=1) -> 0.65 (Archival q=25) -> 0.36 (q=35)
             let edge_t = if q <= 25 {
-                0.85 + (0.55 - 0.85) * ((q - 1) as f32 / 24.0)
+                0.85 + (0.65 - 0.85) * ((q - 1) as f32 / 24.0)
             } else {
-                0.55 + (0.35 - 0.55) * ((q - 25) as f32 / 10.0)
+                0.65 + (0.36 - 0.65) * ((q - 25) as f32 / 10.0)
             };
             Self {
-                q_smooth: 2,
-                q_mid: 2,
+                q_smooth: 3,
+                q_mid: 3,
                 q_edge: 1,
                 edge_t,
                 mid_t: 1.0,
-                dz_smooth: 0.0,
-                shadow_luma: 0.0,
-                q_shadow: 2,
-                freq_tie: true,
+                shadow_lo: 45.0,
+                shadow_hi: 65.0,
+                q_shadow: 1,
                 max_err: 1,
             }
         } else if q <= 65 {
@@ -96,10 +98,9 @@ impl VelvetLatticeParams {
                 q_edge: 1,
                 edge_t,
                 mid_t: 1.0,
-                dz_smooth: 0.0,
-                shadow_luma: 0.0,
+                shadow_lo: 0.0,
+                shadow_hi: 0.0,
                 q_shadow: 3,
-                freq_tie: false,
                 max_err: 1,
             }
         } else {
@@ -113,15 +114,14 @@ impl VelvetLatticeParams {
                 (0.22 + (0.18 - 0.22) * t, 0.55 + (0.35 - 0.55) * t)
             };
             Self {
-                q_smooth: 4,
-                q_mid: 2,
+                q_smooth: 5,
+                q_mid: 3,
                 q_edge: 1,
                 edge_t,
                 mid_t,
-                dz_smooth: 2.1,
-                shadow_luma: 45.0,
-                q_shadow: 2,
-                freq_tie: true,
+                shadow_lo: 40.0,
+                shadow_hi: 72.0,
+                q_shadow: 3,
                 max_err: 2,
             }
         }
@@ -158,40 +158,27 @@ fn validate_inputs(
     );
 }
 
-/// Snap `o` to the nearest residual lattice point `rec = pred + k * q` while enforcing
-/// `0 <= rec <= 255` and `|rec - o| <= q / 2`, with two documented exceptions:
-/// - When `is_smooth && dz_smooth > 0.0`, residuals within `dz_smooth` snap to `pred.clamp(0, 255)`
-///   up to `dz_cap = (q / 2).max(dz_smooth.floor() as i32)` (suppressing `±2` speckle in smooth deep
-///   shadows where `q = 2`; `q_shadow = 2` still keeps `|r| >= 3` on the `2Z` sub-lattice with `MaxE <= 1`).
-/// - Near `0`/`255` boundaries, if neither adjacent lattice point stays within `[0, 255]` and
-///   `|rec - o| <= q / 2`, `o` is returned unchanged (off-lattice lossless fallback).
+/// Deterministic Interleaved Gradient Noise in `[0.0, 1.0)` used solely to dither the
+/// luminance transition between `q_shadow` and `base_q` so shadow protection creates no seam.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn snap_lattice_strict(
-    o: i32,
-    pred: i32,
-    q: i32,
-    dz_smooth: f32,
-    is_smooth: bool,
-    freq_tie: bool,
-    run_freq: &[u32; 256],
-    row_freq: &[u32; 256],
-) -> i32 {
+fn ign_unit(x: usize, y: usize) -> f32 {
+    (52.982_918 * (0.067_110_56 * x as f32 + 0.005_837_15 * y as f32).fract()).fract()
+}
+
+/// Snap `o` to the nearest residual lattice point `rec = pred + k * q` while enforcing
+/// `0 <= rec <= 255` and `|rec - o| <= q / 2`.
+///
+/// Near `0`/`255` boundaries, if neither adjacent lattice point stays within `[0, 255]` and
+/// `|rec - o| <= q / 2`, `o` is returned unchanged (off-lattice lossless fallback).
+/// For odd `q` (`3`, `5`), adjacent lattice points are never equidistant from `o`; for even
+/// `q` (`2` used on semi-transparent alpha), ties break toward the smaller-magnitude residual.
+#[inline]
+fn snap_lattice_strict(o: i32, pred: i32, q: i32) -> i32 {
     if q <= 1 {
         return o;
     }
     let max_e = q / 2;
     let r = o - pred;
-    // Allow smooth deadzone zero-snapping up to `floor(dz_smooth)` even when `q_shadow = 2`
-    // (eliminates `±2` residual speckle in dark smooth regions; `|r| >= 3` stays on `2Z`).
-    if is_smooth && dz_smooth > 0.0 && (r.unsigned_abs() as f32) <= dz_smooth {
-        let z = pred.clamp(0, 255);
-        let dz_cap = max_e.max(dz_smooth.floor() as i32);
-        if (z - o).abs() <= dz_cap {
-            return z;
-        }
-    }
-
     let k_lo = r.div_euclid(q);
     let r_lo = k_lo * q;
     let r_hi = (k_lo + 1) * q;
@@ -212,20 +199,6 @@ fn snap_lattice_strict(
                 rec_lo
             } else if d_hi < d_lo {
                 rec_hi
-            } else if freq_tie {
-                let s_lo = (rec_lo as u8).wrapping_sub(pred as u8) as usize;
-                let s_hi = (rec_hi as u8).wrapping_sub(pred as u8) as usize;
-                let f_lo = run_freq[s_lo] as u64 + row_freq[s_lo] as u64;
-                let f_hi = run_freq[s_hi] as u64 + row_freq[s_hi] as u64;
-                if f_lo > f_hi {
-                    rec_lo
-                } else if f_hi > f_lo {
-                    rec_hi
-                } else if r_lo.abs() <= r_hi.abs() {
-                    rec_lo
-                } else {
-                    rec_hi
-                }
             } else if r_lo.abs() <= r_hi.abs() {
                 rec_lo
             } else {
@@ -240,7 +213,6 @@ fn snap_lattice_strict(
 struct RowBuf {
     pixels: Vec<u8>,
     filtered: Vec<u8>,
-    row_freq: [u32; 256],
 }
 
 impl RowBuf {
@@ -248,7 +220,6 @@ impl RowBuf {
         Self {
             pixels: vec![0u8; row_bytes],
             filtered: vec![0u8; row_bytes],
-            row_freq: [0u32; 256],
         }
     }
 }
@@ -259,7 +230,6 @@ fn encode_row_lattice(
     orig_row: &[u8],
     orig_prev: Option<&[u8]>,
     recon_prev: &[u8],
-    run_freq: &[u32; 256],
     mask: &VisualMask,
     y: usize,
     w: usize,
@@ -269,35 +239,45 @@ fn encode_row_lattice(
     out: &mut RowBuf,
 ) {
     let alpha_ch = bpp - 1;
-    if params.freq_tie {
-        out.row_freq = [0u32; 256];
-    }
 
     for x in 0..w {
         let m = mask.at(x, y);
         let base = x * bpp;
-        let is_smooth = m >= params.mid_t;
         let base_q = if m < params.edge_t {
             params.q_edge
-        } else if is_smooth {
+        } else if m >= params.mid_t {
             params.q_smooth
         } else {
             params.q_mid
         };
-        let mut q = base_q;
 
-        if params.shadow_luma > 0.0 {
-            let luma = if bpp >= 3 {
-                0.299 * orig_row[base] as f32
-                    + 0.587 * orig_row[base + 1] as f32
-                    + 0.114 * orig_row[base + 2] as f32
+        let q = if params.shadow_hi > params.shadow_lo && params.q_shadow < base_q {
+            // Exact integer milli-luma (BT.601 * 1000) prevents `f32` rounding like `45.000004 > 45.0`
+            // from leaking exact integer boundary pixels into the IGN transition ramp.
+            let luma_milli = if bpp >= 3 {
+                299 * orig_row[base] as u32
+                    + 587 * orig_row[base + 1] as u32
+                    + 114 * orig_row[base + 2] as u32
             } else {
-                orig_row[base] as f32
+                1000 * orig_row[base] as u32
             };
-            if luma < params.shadow_luma {
-                q = q.min(params.q_shadow);
+            let lo_milli = (params.shadow_lo.round() as u32) * 1000;
+            let hi_milli = (params.shadow_hi.round() as u32) * 1000;
+            if luma_milli <= lo_milli {
+                params.q_shadow
+            } else if luma_milli < hi_milli {
+                let t = (luma_milli - lo_milli) as f32 / (hi_milli - lo_milli) as f32;
+                if ign_unit(x, y) < t {
+                    base_q
+                } else {
+                    params.q_shadow
+                }
+            } else {
+                base_q
             }
-        }
+        } else {
+            base_q
+        };
 
         let transparent = has_alpha && orig_row[base + alpha_ch] == 0;
         let borders_transparent = has_alpha
@@ -320,47 +300,24 @@ fn encode_row_lattice(
                     o
                 } else {
                     // Semi-transparent alpha snaps independently onto `2Z` (`MaxE <= 1`),
-                    // never consulting RGB luminance or shared RGB symbol frequencies.
+                    // never consulting RGB luminance or shadow IGN transitions.
                     let aq = base_q.min(2);
-                    snap_lattice_strict(
-                        o,
-                        pred,
-                        aq,
-                        0.0,
-                        false,
-                        false,
-                        run_freq,
-                        &out.row_freq,
-                    )
-                    .clamp(1, 254)
+                    snap_lattice_strict(o, pred, aq).clamp(1, 254)
                 }
             } else if q <= 1 {
                 o
             } else {
-                snap_lattice_strict(
-                    o,
-                    pred,
-                    q,
-                    params.dz_smooth,
-                    is_smooth,
-                    params.freq_tie,
-                    run_freq,
-                    &out.row_freq,
-                )
+                snap_lattice_strict(o, pred, q)
             };
 
             let rec = rec_i as u8;
-            let sym = rec.wrapping_sub(pred as u8);
             out.pixels[off] = rec;
-            out.filtered[off] = sym;
-            if params.freq_tie {
-                out.row_freq[sym as usize] += 1;
-            }
+            out.filtered[off] = rec.wrapping_sub(pred as u8);
         }
     }
 }
 
-/// Optimize an 8-bit pixel buffer using isotropic `Average` residual lattices (`VelvetLattice`).
+/// Optimize an 8-bit pixel buffer using isotropic zero-deadzone odd residual lattices (`VelvetLattice`).
 ///
 /// When `quality == 0` or `width <= 1`, performs bit-exact lossless adaptive filtering.
 pub fn optimize(
@@ -422,7 +379,6 @@ pub(crate) fn optimize_internal(
     };
     let mut prev_row_buf = vec![0u8; row_bytes];
     let mut row_buf = RowBuf::new(row_bytes);
-    let mut run_freq = [0u32; 256];
 
     let filtered_cap = row_bytes
         .checked_add(1)
@@ -445,9 +401,6 @@ pub(crate) fn optimize_internal(
                 filtered.push(PngFilter::Up as u8);
                 filter_counts[PngFilter::Up.as_usize()] += 1;
                 filtered.resize(filtered.len() + row_bytes, 0);
-                if params.freq_tie {
-                    run_freq[0] = run_freq[0].saturating_add(row_bytes as u32);
-                }
                 if keep_recon {
                     recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(orig_row);
                 }
@@ -459,26 +412,14 @@ pub(crate) fn optimize_internal(
                     filtered.push(PngFilter::Paeth as u8);
                     filter_counts[PngFilter::Paeth.as_usize()] += 1;
                     for ch in 0..bpp {
-                        let d = orig_row[ch].wrapping_sub(prev_row[ch]);
-                        filtered.push(d);
-                        if params.freq_tie {
-                            run_freq[d as usize] = run_freq[d as usize].saturating_add(1);
-                        }
+                        filtered.push(orig_row[ch].wrapping_sub(prev_row[ch]));
                     }
                     filtered.resize(filtered.len() + (row_bytes - bpp), 0);
                 } else {
                     filtered.push(PngFilter::Sub as u8);
                     filter_counts[PngFilter::Sub.as_usize()] += 1;
                     filtered.extend_from_slice(&orig_row[..bpp]);
-                    if params.freq_tie {
-                        for &b in &orig_row[..bpp] {
-                            run_freq[b as usize] = run_freq[b as usize].saturating_add(1);
-                        }
-                    }
                     filtered.resize(filtered.len() + (row_bytes - bpp), 0);
-                }
-                if params.freq_tie {
-                    run_freq[0] = run_freq[0].saturating_add((row_bytes - bpp) as u32);
                 }
                 if keep_recon {
                     recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(orig_row);
@@ -506,7 +447,6 @@ pub(crate) fn optimize_internal(
             orig_row,
             orig_prev,
             prev_row,
-            &run_freq,
             mask,
             y,
             w,
@@ -516,11 +456,6 @@ pub(crate) fn optimize_internal(
             &mut row_buf,
         );
 
-        if params.freq_tie {
-            for s in 0..256 {
-                run_freq[s] = run_freq[s].saturating_add(row_buf.row_freq[s]);
-            }
-        }
         filter_counts[filter.as_usize()] += 1;
         filtered.push(filter as u8);
         filtered.extend_from_slice(&row_buf.filtered);
