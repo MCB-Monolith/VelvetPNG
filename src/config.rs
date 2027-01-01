@@ -9,7 +9,7 @@ pub enum Preset {
     Archival,
     /// Balanced perceptual quality and size on the zero-deadzone `3Z` isotropic `Average` lattice with active detail protection (quality 50).
     Balanced,
-    /// Higher compression on the zero-deadzone `5Z`/`3Z`/`1Z` isotropic `Average` lattice with IGN-ramped shadow protection (quality 80).
+    /// Higher compression on the chroma-coupled, luma-spike-guarded `4Z`/`3Z`/`1Z` isotropic `Average` lattice (quality 80).
     Compact,
 }
 

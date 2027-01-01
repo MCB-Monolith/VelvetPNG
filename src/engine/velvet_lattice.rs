@@ -1,37 +1,36 @@
-//! Isotropic Zero-Deadzone Odd-Lattice Mask-Adaptive `Average`-DPCM Engine (`VelvetLattice`).
+//! Isotropic Discrete-Lattice Mask-Adaptive `Average`-DPCM Engine (`VelvetLattice`).
 //!
 //! Operates in continuous 8-bit truecolor (`Gray8`, `GrayAlpha8`, `Rgb8`, `Rgba8`) without
 //! palette quantization, combining strictly isotropic 2D PNG `Average` filtering (`Sub` on row `0`)
-//! with **odd integer residual lattices (`3Z`, `5Z`), zero deadzone clipping, zero
-//! frequency-guided tie-breaking bias, and always-active `VisualMask` detail protection
-//! (`q_edge = 1`, `edge_t > 0.15`) across every lossy quality `1..=100`**:
+//! with discrete integer residual lattices, zero deadzone clipping, and **always-active
+//! `VisualMask` detail protection (`q_edge = 1`, `edge_t > 0.15`) across every lossy quality
+//! `1..=100`**:
 //!
-//! Odd lattices have no equidistant midpoint ties (`|r_lo - o| != |r_hi - o|`), eliminating
-//! systematic `r = +1 -> 0` tie-snap bias and subpixel shift while preserving natural film grain
-//! variance across smooth gradients and deep shadows.
-//!
-//! - **`q = 1..=35` (`Archival` = `25`)**: `3Z` residual lattice (`strict MaxE <= 1`) with wide
-//!   lossless detail protection (`edge_t`: `0.85` at `1` → `0.65` at `25` → `0.36` at `35`) and
-//!   IGN-ramped lossless deep-shadow protection (`q_shadow = 1` for `luma <= 45.0`, transitioning
-//!   smoothly to `3Z` over `45.0..65.0`).
-//! - **`q = 36..=65` (`Balanced` = `50`)**: `3Z` residual lattice (`strict MaxE <= 1`) with active
-//!   detail protection (`edge_t`: `0.35` at `36` → `0.30` at `50` → `0.25` at `65`).
-//! - **`q = 66..=100` (`Compact` = `80`)**: Nested `5Z`/`3Z`/`1Z` residual lattice (`strict
-//!   MaxE <= 2`, zero deadzone). Sharp details below `edge_t` (`0.25` at `66` → `0.22` at `80` →
-//!   `0.18` at `100`) stay bit-exact lossless (`q_edge = 1`); mid-textures (`edge_t <= m < mid_t`,
-//!   where `mid_t` ramps `0.85` at `66` → `0.55` at `80` → `0.35` at `100`) use `3Z` (`MaxE <= 1`);
-//!   smooth deep shadows ramp smoothly from `q_shadow = 3` (`luma <= 40.0`, `MaxE <= 1`) to `5Z`
-//!   over `40.0..72.0` via deterministic Interleaved Gradient Noise (IGN) threshold modulation so
-//!   there is no visible luminance seam.
+//! - **`q = 1..=35` (`Archival` = `25`)**: Zero-deadzone `3Z` residual lattice (`strict MaxE <= 1`)
+//!   with wide lossless detail protection (`edge_t`: `0.85` at `1` → `0.65` at `25` → `0.36` at
+//!   `35`) and IGN-ramped lossless deep-shadow protection (`q_shadow = 1` for `luma <= 45`,
+//!   blending smoothly to `3Z` over `45..65`).
+//! - **`q = 36..=65` (`Balanced` = `50`)**: Zero-deadzone `3Z` residual lattice (`strict MaxE <= 1`)
+//!   with active detail protection (`edge_t`: `0.35` at `36` → `0.30` at `50` → `0.25` at `65`).
+//! - **`q = 66..=100` (`Compact` = `80`)**: Zero-deadzone chroma-coupled `4Z` isotropic `Average`
+//!   lattice (`strict MaxE <= 2`, `freq_tie = true`, `couple_spread = 2.0`, `mid_t == edge_t`,
+//!   `edge_t`: `0.25` at `66` → `0.22` at `80` → `0.18` at `100`). For `Rgb8`/`Rgba8`, when the
+//!   three channel residuals sit within `2.0` LSB of their mean (`|3 * r_c - sum_r| <= 6`), all
+//!   three channels snap onto one shared `4Z` residual (reducing chromatic speckle and shrinking
+//!   DEFLATE streams). Any RGB pixel whose `4Z` candidate exceeds `|299*er + 587*eg + 114*eb| <= 1800`
+//!   falls back strictly to `3Z` (`MaxE <= 1`), eliminating `(±2, ±2, ±2)`, `(±2, ±2, ±1)` bright
+//!   and dark luminance spikes while keeping dark-key portraits compact. `Gray8`/`GrayAlpha8` omit
+//!   the RGB coupling and luma-spike fallback (since `±2` always has `|luma_err| == 2.0`).
 //! - **Lossless 1D row bypass**: On `y >= 1`, exact duplicate rows emit `Up` (all zeros) and
 //!   horizontally constant rows emit `Paeth` (when `prev_row` is also horizontally constant) or
 //!   `Sub` (fallback when `prev_row` varies horizontally).
 //! - **Alpha & cutout-boundary protection**: Strictly pins `x == 0`, `alpha == 0`, `alpha == 255`,
 //!   hidden RGB under `alpha == 0`, and non-transparent (`a > 0`) RGB pixels bordering `alpha == 0`
 //!   (`left` or `up`). On non-bypass rows, semi-transparent alpha (`1..=254`) snaps independently
-//!   onto `2Z` (`clamp(1, 254)`, `MaxE <= 1`) without consulting RGB luminance or shadow IGN
-//!   (it still consults `VisualMask` `edge_t` where `q_edge = 1`, and 1D lossless bypass checks
-//!   full-row RGB+A equality/constancy).
+//!   onto `2Z` (`clamp(1, 254)`, `freq_tie = false`, `MaxE <= 1`) without consulting RGB luminance,
+//!   shadow IGN transitions, RGB coupling, or shared RGB symbol frequencies (it still consults
+//!   `VisualMask` `edge_t` where `q_edge = 1`, and 1D lossless bypass checks full-row RGB+A
+//!   equality/constancy).
 
 use crate::config::PixelLayout;
 use crate::engine::{EngineOutput, compute_zero_residual_pct};
@@ -49,7 +48,7 @@ pub struct VelvetLatticeParams {
     pub q_edge: i32,
     /// VisualMask threshold below which `q_edge` applies (strictly `> 0.15` for all `1..=100`).
     pub edge_t: f32,
-    /// VisualMask threshold at or above which `q_smooth` applies.
+    /// VisualMask threshold at or above which `q_smooth` applies (`>= edge_t`).
     pub mid_t: f32,
     /// Lower luminance bound below which `q_shadow` strictly applies (`0.0` with `shadow_hi == 0.0` disables).
     pub shadow_lo: f32,
@@ -58,13 +57,19 @@ pub struct VelvetLatticeParams {
     pub shadow_hi: f32,
     /// Lattice step used in deep shadows (`luma <= shadow_lo`).
     pub q_shadow: i32,
+    /// Break equidistant even-lattice midpoint ties using running + current-row symbol frequencies.
+    pub freq_tie: bool,
+    /// Maximum integer `|3 * r_c - sum_r|` (`<= 6` == `<= 2.0` LSB from mean) for shared RGB coupling (`0` disables).
+    pub couple_spread_x3: i32,
+    /// Maximum allowed BT.601 `|299*er + 587*eg + 114*eb|` on RGB/RGBA `4Z` pixels before falling back to `3Z` (`0` disables).
+    pub max_luma_milli_err: i32,
     /// Worst-case per-channel reconstruction error bound (`q_smooth / 2`).
     pub max_err: i32,
 }
 
 impl VelvetLatticeParams {
     /// Map `quality` in `1..=100` onto monotonically non-increasing `edge_t` and zero-deadzone
-    /// odd residual lattice parameters with active detail protection on every quality value.
+    /// discrete residual lattice parameters with active detail protection on every quality value.
     pub fn from_quality(quality: u8) -> Self {
         let q = quality.clamp(1, 100);
         if q <= 35 {
@@ -83,6 +88,9 @@ impl VelvetLatticeParams {
                 shadow_lo: 45.0,
                 shadow_hi: 65.0,
                 q_shadow: 1,
+                freq_tie: false,
+                couple_spread_x3: 0,
+                max_luma_milli_err: 0,
                 max_err: 1,
             }
         } else if q <= 65 {
@@ -101,27 +109,32 @@ impl VelvetLatticeParams {
                 shadow_lo: 0.0,
                 shadow_hi: 0.0,
                 q_shadow: 3,
+                freq_tie: false,
+                couple_spread_x3: 0,
+                max_luma_milli_err: 0,
                 max_err: 1,
             }
         } else {
-            // edge_t: 0.25 (q=66) -> 0.22 (Compact q=80) -> 0.18 (q=100)
-            // mid_t:  0.85 (q=66) -> 0.55 (Compact q=80) -> 0.35 (q=100)
-            let (edge_t, mid_t) = if q <= 80 {
+            // edge_t == mid_t: 0.25 (q=66) -> 0.22 (Compact q=80) -> 0.18 (q=100)
+            let edge_t = if q <= 80 {
                 let t = (q - 66) as f32 / 14.0;
-                (0.25 + (0.22 - 0.25) * t, 0.85 + (0.55 - 0.85) * t)
+                0.25 + (0.22 - 0.25) * t
             } else {
                 let t = (q - 80) as f32 / 20.0;
-                (0.22 + (0.18 - 0.22) * t, 0.55 + (0.35 - 0.55) * t)
+                0.22 + (0.18 - 0.22) * t
             };
             Self {
-                q_smooth: 5,
-                q_mid: 3,
+                q_smooth: 4,
+                q_mid: 4,
                 q_edge: 1,
                 edge_t,
-                mid_t,
-                shadow_lo: 40.0,
-                shadow_hi: 72.0,
-                q_shadow: 3,
+                mid_t: edge_t,
+                shadow_lo: 0.0,
+                shadow_hi: 0.0,
+                q_shadow: 4,
+                freq_tie: true,
+                couple_spread_x3: 6,
+                max_luma_milli_err: 1800,
                 max_err: 2,
             }
         }
@@ -170,10 +183,18 @@ fn ign_unit(x: usize, y: usize) -> f32 {
 ///
 /// Near `0`/`255` boundaries, if neither adjacent lattice point stays within `[0, 255]` and
 /// `|rec - o| <= q / 2`, `o` is returned unchanged (off-lattice lossless fallback).
-/// For odd `q` (`3`, `5`), adjacent lattice points are never equidistant from `o`; for even
-/// `q` (`2` used on semi-transparent alpha), ties break toward the smaller-magnitude residual.
+/// For odd `q` (`3`), adjacent lattice points are never equidistant from `o`; for even `q`
+/// (`4` when `freq_tie` is enabled on non-alpha channels), ties pick the higher-frequency
+/// symbol in `run_freq + row_freq` (breaking further ties toward the smaller-magnitude residual).
 #[inline]
-fn snap_lattice_strict(o: i32, pred: i32, q: i32) -> i32 {
+fn snap_lattice_strict(
+    o: i32,
+    pred: i32,
+    q: i32,
+    freq_tie: bool,
+    run_freq: &[u32; 256],
+    row_freq: &[u32; 256],
+) -> i32 {
     if q <= 1 {
         return o;
     }
@@ -199,6 +220,20 @@ fn snap_lattice_strict(o: i32, pred: i32, q: i32) -> i32 {
                 rec_lo
             } else if d_hi < d_lo {
                 rec_hi
+            } else if freq_tie {
+                let s_lo = (rec_lo as u8).wrapping_sub(pred as u8) as usize;
+                let s_hi = (rec_hi as u8).wrapping_sub(pred as u8) as usize;
+                let f_lo = run_freq[s_lo] as u64 + row_freq[s_lo] as u64;
+                let f_hi = run_freq[s_hi] as u64 + row_freq[s_hi] as u64;
+                if f_lo > f_hi {
+                    rec_lo
+                } else if f_hi > f_lo {
+                    rec_hi
+                } else if r_lo.abs() <= r_hi.abs() {
+                    rec_lo
+                } else {
+                    rec_hi
+                }
             } else if r_lo.abs() <= r_hi.abs() {
                 rec_lo
             } else {
@@ -213,6 +248,7 @@ fn snap_lattice_strict(o: i32, pred: i32, q: i32) -> i32 {
 struct RowBuf {
     pixels: Vec<u8>,
     filtered: Vec<u8>,
+    row_freq: [u32; 256],
 }
 
 impl RowBuf {
@@ -220,6 +256,7 @@ impl RowBuf {
         Self {
             pixels: vec![0u8; row_bytes],
             filtered: vec![0u8; row_bytes],
+            row_freq: [0u32; 256],
         }
     }
 }
@@ -230,6 +267,7 @@ fn encode_row_lattice(
     orig_row: &[u8],
     orig_prev: Option<&[u8]>,
     recon_prev: &[u8],
+    run_freq: &[u32; 256],
     mask: &VisualMask,
     y: usize,
     w: usize,
@@ -239,6 +277,10 @@ fn encode_row_lattice(
     out: &mut RowBuf,
 ) {
     let alpha_ch = bpp - 1;
+    let is_color = bpp >= 3;
+    if params.freq_tie {
+        out.row_freq = [0u32; 256];
+    }
 
     for x in 0..w {
         let m = mask.at(x, y);
@@ -254,7 +296,7 @@ fn encode_row_lattice(
         let q = if params.shadow_hi > params.shadow_lo && params.q_shadow < base_q {
             // Exact integer milli-luma (BT.601 * 1000) prevents `f32` rounding like `45.000004 > 45.0`
             // from leaking exact integer boundary pixels into the IGN transition ramp.
-            let luma_milli = if bpp >= 3 {
+            let luma_milli = if is_color {
                 299 * orig_row[base] as u32
                     + 587 * orig_row[base + 1] as u32
                     + 114 * orig_row[base + 2] as u32
@@ -285,31 +327,128 @@ fn encode_row_lattice(
             && ((x > 0 && orig_row[base - bpp + alpha_ch] == 0)
                 || orig_prev.is_some_and(|op| op[base + alpha_ch] == 0));
 
-        for ch in 0..bpp {
-            let off = base + ch;
+        // Color path (`Rgb8` / `Rgba8`) supports optional shared RGB coupling and luma-spike
+        // fallback onto `3Z`, while leaving alpha strictly independent.
+        if is_color {
+            let mut o_rgb = [0i32; 3];
+            let mut p_rgb = [0i32; 3];
+            for ch in 0..3 {
+                let off = base + ch;
+                o_rgb[ch] = orig_row[off] as i32;
+                let left = if x > 0 { out.pixels[off - bpp] } else { 0 };
+                let up = if y > 0 { recon_prev[off] } else { 0 };
+                p_rgb[ch] = predict_byte(filter, left, up, 0) as i32;
+            }
+
+            let rec_rgb = if x == 0 || transparent || borders_transparent || q <= 1 {
+                o_rgb
+            } else {
+                let mut cand = [0i32; 3];
+                let mut coupled = false;
+                if q > 3 && params.couple_spread_x3 > 0 {
+                    let r = [
+                        o_rgb[0] - p_rgb[0],
+                        o_rgb[1] - p_rgb[1],
+                        o_rgb[2] - p_rgb[2],
+                    ];
+                    let sum_r = r[0] + r[1] + r[2];
+                    let spread_x3 = (3 * r[0] - sum_r)
+                        .abs()
+                        .max((3 * r[1] - sum_r).abs())
+                        .max((3 * r[2] - sum_r).abs());
+                    if spread_x3 <= params.couple_spread_x3 {
+                        let mr_i = (sum_r as f32 / 3.0).round() as i32;
+                        let k = (mr_i as f32 / q as f32).round() as i32;
+                        let r_sh = k * q;
+                        let max_e = q / 2;
+                        let ok = (0..3).all(|c| {
+                            let rc = p_rgb[c] + r_sh;
+                            (0..=255).contains(&rc) && (rc - o_rgb[c]).abs() <= max_e
+                        });
+                        if ok {
+                            for c in 0..3 {
+                                cand[c] = p_rgb[c] + r_sh;
+                            }
+                            coupled = true;
+                        }
+                    }
+                }
+                if !coupled {
+                    for ch in 0..3 {
+                        cand[ch] = snap_lattice_strict(
+                            o_rgb[ch],
+                            p_rgb[ch],
+                            q,
+                            params.freq_tie,
+                            run_freq,
+                            &out.row_freq,
+                        );
+                    }
+                }
+                if q > 3 && params.max_luma_milli_err > 0 {
+                    let er = cand[0] - o_rgb[0];
+                    let eg = cand[1] - o_rgb[1];
+                    let eb = cand[2] - o_rgb[2];
+                    if (299 * er + 587 * eg + 114 * eb).abs() > params.max_luma_milli_err {
+                        for ch in 0..3 {
+                            cand[ch] = snap_lattice_strict(
+                                o_rgb[ch],
+                                p_rgb[ch],
+                                3,
+                                false,
+                                run_freq,
+                                &out.row_freq,
+                            );
+                        }
+                    }
+                }
+                cand
+            };
+
+            for ch in 0..3 {
+                let off = base + ch;
+                let rec = rec_rgb[ch] as u8;
+                let sym = rec.wrapping_sub(p_rgb[ch] as u8);
+                out.pixels[off] = rec;
+                out.filtered[off] = sym;
+                if params.freq_tie {
+                    out.row_freq[sym as usize] += 1;
+                }
+            }
+        } else {
+            let off = base;
             let o = orig_row[off] as i32;
             let left = if x > 0 { out.pixels[off - bpp] } else { 0 };
             let up = if y > 0 { recon_prev[off] } else { 0 };
             let pred = predict_byte(filter, left, up, 0) as i32;
-            let is_alpha = has_alpha && ch == alpha_ch;
-
-            let rec_i = if x == 0 || transparent || (!is_alpha && borders_transparent) {
-                o
-            } else if is_alpha {
-                if o == 0 || o == 255 {
-                    o
-                } else {
-                    // Semi-transparent alpha snaps independently onto `2Z` (`MaxE <= 1`),
-                    // never consulting RGB luminance or shadow IGN transitions.
-                    let aq = base_q.min(2);
-                    snap_lattice_strict(o, pred, aq).clamp(1, 254)
-                }
-            } else if q <= 1 {
+            let rec_i = if x == 0 || transparent || borders_transparent || q <= 1 {
                 o
             } else {
-                snap_lattice_strict(o, pred, q)
+                snap_lattice_strict(o, pred, q, params.freq_tie, run_freq, &out.row_freq)
             };
+            let rec = rec_i as u8;
+            let sym = rec.wrapping_sub(pred as u8);
+            out.pixels[off] = rec;
+            out.filtered[off] = sym;
+            if params.freq_tie {
+                out.row_freq[sym as usize] += 1;
+            }
+        }
 
+        if has_alpha {
+            let off = base + alpha_ch;
+            let o = orig_row[off] as i32;
+            let left = if x > 0 { out.pixels[off - bpp] } else { 0 };
+            let up = if y > 0 { recon_prev[off] } else { 0 };
+            let pred = predict_byte(filter, left, up, 0) as i32;
+            let rec_i = if x == 0 || o == 0 || o == 255 {
+                o
+            } else {
+                // Semi-transparent alpha snaps independently onto `2Z` (`MaxE <= 1`),
+                // never consulting RGB luminance, IGN transitions, coupling, or RGB frequencies.
+                let aq = base_q.min(2);
+                snap_lattice_strict(o, pred, aq, false, run_freq, &out.row_freq).clamp(1, 254)
+            };
             let rec = rec_i as u8;
             out.pixels[off] = rec;
             out.filtered[off] = rec.wrapping_sub(pred as u8);
@@ -317,7 +456,7 @@ fn encode_row_lattice(
     }
 }
 
-/// Optimize an 8-bit pixel buffer using isotropic zero-deadzone odd residual lattices (`VelvetLattice`).
+/// Optimize an 8-bit pixel buffer using isotropic zero-deadzone residual lattices (`VelvetLattice`).
 ///
 /// When `quality == 0` or `width <= 1`, performs bit-exact lossless adaptive filtering.
 pub fn optimize(
@@ -368,6 +507,7 @@ pub(crate) fn optimize_internal(
 
     let params = VelvetLatticeParams::from_quality(quality);
     let has_alpha = layout.has_alpha();
+    let non_alpha_ch = if has_alpha { bpp - 1 } else { bpp };
 
     let recon_len = h
         .checked_mul(row_bytes)
@@ -379,6 +519,7 @@ pub(crate) fn optimize_internal(
     };
     let mut prev_row_buf = vec![0u8; row_bytes];
     let mut row_buf = RowBuf::new(row_bytes);
+    let mut run_freq = [0u32; 256];
 
     let filtered_cap = row_bytes
         .checked_add(1)
@@ -401,6 +542,9 @@ pub(crate) fn optimize_internal(
                 filtered.push(PngFilter::Up as u8);
                 filter_counts[PngFilter::Up.as_usize()] += 1;
                 filtered.resize(filtered.len() + row_bytes, 0);
+                if params.freq_tie {
+                    run_freq[0] = run_freq[0].saturating_add((w * non_alpha_ch) as u32);
+                }
                 if keep_recon {
                     recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(orig_row);
                 }
@@ -412,14 +556,26 @@ pub(crate) fn optimize_internal(
                     filtered.push(PngFilter::Paeth as u8);
                     filter_counts[PngFilter::Paeth.as_usize()] += 1;
                     for ch in 0..bpp {
-                        filtered.push(orig_row[ch].wrapping_sub(prev_row[ch]));
+                        let d = orig_row[ch].wrapping_sub(prev_row[ch]);
+                        filtered.push(d);
+                        if params.freq_tie && ch < non_alpha_ch {
+                            run_freq[d as usize] = run_freq[d as usize].saturating_add(1);
+                        }
                     }
                     filtered.resize(filtered.len() + (row_bytes - bpp), 0);
                 } else {
                     filtered.push(PngFilter::Sub as u8);
                     filter_counts[PngFilter::Sub.as_usize()] += 1;
                     filtered.extend_from_slice(&orig_row[..bpp]);
+                    if params.freq_tie {
+                        for &b in &orig_row[..non_alpha_ch] {
+                            run_freq[b as usize] = run_freq[b as usize].saturating_add(1);
+                        }
+                    }
                     filtered.resize(filtered.len() + (row_bytes - bpp), 0);
+                }
+                if params.freq_tie {
+                    run_freq[0] = run_freq[0].saturating_add(((w - 1) * non_alpha_ch) as u32);
                 }
                 if keep_recon {
                     recon[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(orig_row);
@@ -447,6 +603,7 @@ pub(crate) fn optimize_internal(
             orig_row,
             orig_prev,
             prev_row,
+            &run_freq,
             mask,
             y,
             w,
@@ -456,6 +613,11 @@ pub(crate) fn optimize_internal(
             &mut row_buf,
         );
 
+        if params.freq_tie {
+            for s in 0..256 {
+                run_freq[s] = run_freq[s].saturating_add(row_buf.row_freq[s]);
+            }
+        }
         filter_counts[filter.as_usize()] += 1;
         filtered.push(filter as u8);
         filtered.extend_from_slice(&row_buf.filtered);

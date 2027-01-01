@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2027-01-01
+
+### Changed
+- **Reworked `Compact` (`q = 66..=100`, `q = 80`) to chroma-coupled, luma-spike-guarded `4Z` (`src/engine/velvet_lattice.rs`):** In `v0.5.0`, `Compact`'s `shadow_lo = 40 / shadow_hi = 72` gate and `mid_t = 0.55` downgraded most dark-key portraits back to `3Z` (`Balanced`), while independent per-channel `5Z` rounding introduced `(±2, ±2, ±2)` luminance spikes and coarse chromatic noise on bright smooth areas. `Compact` now uses zero-deadzone `4Z` (`q_smooth = q_mid = q_shadow = 4`, `mid_t == edge_t`, `edge_t: 0.25 -> 0.22 -> 0.18`, `freq_tie = true`, `strict MaxE <= 2`) with:
+  - Shared RGB coupling (`couple_spread_x3 = 6`, i.e., `<= 2.0` LSB from mean residual) snapping all three channels onto one common `4Z` residual when within tolerance.
+  - Exact integer BT.601 luma-spike fallback (`max_luma_milli_err = 1800`, falling back strictly to `3Z` / `MaxE <= 1`) on `Rgb8`/`Rgba8`, eliminating `(±2, ±2, ±2)` and `(±2, ±2, ±1)` luminance spikes while keeping dark-key portraits compact (`Gray8`/`GrayAlpha8` omit RGB coupling and the luma-spike guard).
+  - **`Archival` (`q = 1..=35`) and `Balanced` (`q = 36..=65`) remain completely unchanged.**
+  - `eval_suite` gains on `Compact`: `studio_vignette_1080p` drops from `225,649 B` (`25.9%`, `43.79 dB`) to `142,560 B` (`53.2%`, `45.87 dB`, `Bias -1.093 -> -0.785`); `portrait_skin_grain` drops `38,966 -> 37,235 B` (`55.2%`, `45.20 -> 47.04 dB`); `microtexture_pores` drops `43,718 -> 40,096 B` (`50.6%`, `45.23 -> 47.27 dB`); `hair_edges_bokeh` improves `47.34 -> 48.73 dB` (`72,410 B`).
+  - Restored `run_freq` / `row_freq` tracking strictly for non-alpha channels when `freq_tie = true` (including skipping alpha bytes on 1D lossless bypass rows); semi-transparent alpha (`1..=254`) remains strictly isolated on `2Z` (`freq_tie = false`, `clamp(1, 254)`, `MaxE <= 1`).
+- **Updated `tests/engine_invariants.rs`:** Replaced the `5Z` / `Compact` shadow-ramp test with `velvet_lattice_enforces_compact_4z_coupling_luma_guard_and_archival_shadow_ramp`, covering `4Z`/`3Z` residual invariants, shared RGB `4Z` coupling, BT.601 `<= 1800` milli-LSB luma-spike fallback (with `e == 0` boundary fallback handling), `Gray8` `±2` activity, and `Archival`'s `45..65` IGN ramp + exact `luma == 45` boundary.
+
 ## [0.5.0] - 2026-12-30
 
 ### Changed

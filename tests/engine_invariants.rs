@@ -234,14 +234,20 @@ fn velvet_lattice_keep_recon_false_matches_true_and_quality_sweep_is_smooth() {
         assert_eq!(rep.filter_counts, full.filter_counts);
     }
 
-    // Quality monotonicity inside the Compact 5Z/3Z tier (66..=100).
+    // Quality monotonicity inside the Compact 4Z tier (66..=100).
     let p66 = velvet_lattice::VelvetLatticeParams::from_quality(66);
     let p80 = velvet_lattice::VelvetLatticeParams::from_quality(80);
     let p100 = velvet_lattice::VelvetLatticeParams::from_quality(100);
-    assert!(p66.mid_t > p80.mid_t && p80.mid_t > p100.mid_t);
-    assert_eq!(p66.q_smooth, 5);
-    assert_eq!(p66.q_mid, 3);
-    assert_eq!(p66.q_shadow, 3);
+    assert!(p66.edge_t > p80.edge_t && p80.edge_t > p100.edge_t);
+    assert_eq!(p66.mid_t, p66.edge_t);
+    assert_eq!(p80.mid_t, p80.edge_t);
+    assert_eq!(p100.mid_t, p100.edge_t);
+    assert_eq!(p66.q_smooth, 4);
+    assert_eq!(p66.q_mid, 4);
+    assert_eq!(p66.q_shadow, 4);
+    assert!(p66.freq_tie);
+    assert_eq!(p66.couple_spread_x3, 6);
+    assert_eq!(p66.max_luma_milli_err, 1800);
     assert_eq!(p66.max_err, 2);
     assert_eq!(p100.max_err, 2);
 }
@@ -469,9 +475,9 @@ fn velvet_lattice_quality_bounds_and_transitions_across_1_to_100() {
         );
         prev_edge_t = p.edge_t;
         if q >= 66 {
-            assert!(
-                p.mid_t > p.edge_t,
-                "q={q} mid_t ({}) must stay strictly above edge_t ({})",
+            assert_eq!(
+                p.mid_t, p.edge_t,
+                "q={q} Compact must keep mid_t ({}) equal to edge_t ({})",
                 p.mid_t,
                 p.edge_t
             );
@@ -500,11 +506,14 @@ fn velvet_lattice_quality_bounds_and_transitions_across_1_to_100() {
             assert_eq!(p.shadow_lo, 0.0);
             assert_eq!(p.shadow_hi, 0.0);
         } else {
-            assert_eq!(p.q_smooth, 5);
-            assert_eq!(p.q_mid, 3);
-            assert_eq!(p.q_shadow, 3);
-            assert_eq!(p.shadow_lo, 40.0);
-            assert_eq!(p.shadow_hi, 72.0);
+            assert_eq!(p.q_smooth, 4);
+            assert_eq!(p.q_mid, 4);
+            assert_eq!(p.q_shadow, 4);
+            assert_eq!(p.shadow_lo, 0.0);
+            assert_eq!(p.shadow_hi, 0.0);
+            assert!(p.freq_tie);
+            assert_eq!(p.couple_spread_x3, 6);
+            assert_eq!(p.max_luma_milli_err, 1800);
         }
     }
 }
@@ -815,58 +824,107 @@ fn velvet_lattice_enforces_3z_odd_lattices_and_alpha_independence() {
 }
 
 #[test]
-fn velvet_lattice_enforces_compact_5z_and_shadow_ign_ramps() {
-    // 1. Bright smooth ramp (RGB 100..=190, strictly above Compact shadow_hi = 72) with
-    //    alternating ±2..±7 steps exercises Compact's `5Z` lattice (`r % 5 == 0`, `MaxE <= 2`).
-    let (w, h) = (64u32, 32u32);
-    let mut bright = Vec::with_capacity((w * h * 3) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            let v = (120 + ((x * 3 + y * 5) % 41)) as u8;
-            bright.extend_from_slice(&[v, v.wrapping_add(3).min(200), v.wrapping_sub(2)]);
-        }
-    }
+fn velvet_lattice_enforces_compact_4z_coupling_luma_guard_and_archival_shadow_ramp() {
+    // 1. Compact (`q = 80`) on a real-like portrait: every modified RGB pixel must satisfy
+    //    `max_err <= 2`, exact BT.601 `|299*er + 587*eg + 114*eb| <= 1800`, and lie on either
+    //    `4Z` or `3Z` (luma-spike fallback). Must non-vacuously exercise shared RGB coupling,
+    //    nonzero `4Z` residuals, and `3Z` luma-spike fallbacks.
+    let img = common::portrait_skin_grain(128, 128);
     let mask = velvetpng::mask::VisualMask {
-        width: w,
-        height: h,
-        tolerance_scale: vec![1.0; (w * h) as usize],
+        width: 128,
+        height: 128,
+        tolerance_scale: vec![1.0; 128 * 128],
     };
     let cmp = optimize_pixels_lossy(
-        &bright,
-        w,
-        h,
+        &img.pixels,
+        128,
+        128,
         PixelLayout::Rgb8,
         Preset::Compact.quality(),
         &mask,
         &mut |_, _| {},
     );
-    let stride = w as usize * 3 + 1;
-    let mut nonzero_5z = 0usize;
-    let mut off_3z = 0usize;
-    for y in 1..h as usize {
-        for x in 1..w as usize {
+    let stride = 128 * 3 + 1;
+    let mut nonzero_4z = 0usize;
+    let mut coupled_4z = 0usize;
+    let mut fallback_3z_only = 0usize;
+    for y in 1..128usize {
+        for x in 1..128usize {
             let off = y * stride + 1 + x * 3;
-            let pi = (y * w as usize + x) * 3;
-            for c in 0..3 {
-                let r = cmp.filtered[off + c] as i8;
-                assert_eq!(r % 5, 0, "Compact bright smooth residual {r} off 5Z at ({x},{y},{c})");
-                if r != 0 {
-                    nonzero_5z += 1;
+            let pi = (y * 128 + x) * 3;
+            let r = [
+                cmp.filtered[off] as i8,
+                cmp.filtered[off + 1] as i8,
+                cmp.filtered[off + 2] as i8,
+            ];
+            let e = [
+                cmp.reconstructed[pi] as i32 - img.pixels[pi] as i32,
+                cmp.reconstructed[pi + 1] as i32 - img.pixels[pi + 1] as i32,
+                cmp.reconstructed[pi + 2] as i32 - img.pixels[pi + 2] as i32,
+            ];
+            assert!(
+                e.iter().all(|&v| v.abs() <= 2),
+                "Compact RGB error exceeded ±2 at ({x},{y}): {e:?}"
+            );
+            let luma_err = (299 * e[0] + 587 * e[1] + 114 * e[2]).abs();
+            assert!(
+                luma_err <= 1800,
+                "Compact RGB luma spike leaked past 1800 milli-LSB at ({x},{y}): e={e:?} luma={luma_err}"
+            );
+            let on_4z = (0..3).all(|c| r[c] % 4 == 0 || e[c] == 0);
+            let on_3z = (0..3).all(|c| r[c] % 3 == 0 || e[c] == 0);
+            assert!(on_4z || on_3z, "Compact RGB residual off 4Z/3Z at ({x},{y}): r={r:?} e={e:?}");
+            if on_4z && r.iter().any(|&v| v != 0) && r.iter().all(|&v| v % 4 == 0) {
+                nonzero_4z += 1;
+                if r[0] == r[1] && r[1] == r[2] {
+                    coupled_4z += 1;
                 }
-                if r % 3 != 0 {
-                    off_3z += 1;
-                }
-                let err = (cmp.reconstructed[pi + c] as i32 - bright[pi + c] as i32).abs();
-                assert!(err <= 2, "Compact err {err} exceeded 2 at ({x},{y},{c})");
+            }
+            if on_3z && !on_4z {
+                fallback_3z_only += 1;
+                assert!(
+                    e.iter().all(|&v| v.abs() <= 1),
+                    "Compact 3Z fallback exceeded ±1 at ({x},{y}): {e:?}"
+                );
             }
         }
     }
-    assert!(nonzero_5z > 1_000, "Compact 5Z check must emit nonzero 5Z residuals ({nonzero_5z})");
-    assert!(off_3z > 200, "Compact 5Z check must emit residuals not divisible by 3 ({off_3z})");
+    assert!(nonzero_4z > 1_000, "Compact must emit nonzero 4Z residuals ({nonzero_4z})");
+    assert!(coupled_4z > 200, "Compact must exercise shared RGB 4Z coupling ({coupled_4z})");
+    assert!(fallback_3z_only > 100, "Compact must exercise 3Z luma-spike fallbacks ({fallback_3z_only})");
 
-    // 2. Exact integer BT.601 boundary check (`RGB(45,45,45)` and `RGB(56,46,11)` == exact 45.0;
-    //    `RGB(10,58,26)` == exact 40.0) plus IGN transition ramp exercise (`45..65` Archival,
-    //    `40..72` Compact).
+    // 1b. Grayscale `Compact` omits the RGB luma-spike guard so `±2` / `4Z` stays active.
+    let gray = common::grayscale_portrait(64, 64);
+    let gmask = velvetpng::mask::VisualMask {
+        width: 64,
+        height: 64,
+        tolerance_scale: vec![1.0; 64 * 64],
+    };
+    let gcmp = optimize_pixels_lossy(
+        &gray.pixels,
+        64,
+        64,
+        PixelLayout::Gray8,
+        Preset::Compact.quality(),
+        &gmask,
+        &mut |_, _| {},
+    );
+    let gstride = 64 + 1;
+    let mut gray_err2 = 0usize;
+    for y in 1..64usize {
+        for x in 1..64usize {
+            let r = gcmp.filtered[y * gstride + 1 + x] as i8;
+            let e = (gcmp.reconstructed[y * 64 + x] as i32 - gray.pixels[y * 64 + x] as i32).abs();
+            assert!(r % 4 == 0 || e == 0, "Compact Gray8 residual {r} off 4Z (err={e}) at ({x},{y})");
+            assert!(e <= 2, "Compact Gray8 err {e} > 2 at ({x},{y})");
+            if e == 2 {
+                gray_err2 += 1;
+            }
+        }
+    }
+    assert!(gray_err2 > 100, "Compact Gray8 must keep ±2 quantization active ({gray_err2})");
+
+    // 2. Archival IGN transition ramp (`45..65`) and exact BT.601 `luma == 45` boundary.
     let (rw, rh) = (64u32, 32u32);
     let rmask = velvetpng::mask::VisualMask {
         width: rw,
@@ -876,7 +934,6 @@ fn velvet_lattice_enforces_compact_5z_and_shadow_ign_ramps() {
     let mut arch_ramp = Vec::with_capacity((rw * rh * 3) as usize);
     for y in 0..rh {
         for x in 0..rw {
-            // Oscillate around luma 55 (strictly inside 45..65) with step > 1 to expose both q=1 and q=3.
             let base = if (x + y) % 2 == 0 { 51u8 } else { 59u8 };
             arch_ramp.extend_from_slice(&[base, base, base]);
         }
@@ -911,7 +968,6 @@ fn velvet_lattice_enforces_compact_5z_and_shadow_ign_ramps() {
         "Archival IGN ramp (45..65) must blend both q=1 (off-3Z={a_off_3z}) and q=3 (modified={a_modified})"
     );
 
-    // Exact boundary pixels `RGB(45,45,45)` and `RGB(56,46,11)` must stay bit-exact under Archival.
     let mut exact45 = Vec::with_capacity((rw * rh * 3) as usize);
     for y in 0..rh {
         for x in 0..rw {
@@ -935,85 +991,14 @@ fn velvet_lattice_enforces_compact_5z_and_shadow_ign_ramps() {
         a45.reconstructed, exact45,
         "Archival must keep exact BT.601 luma == 45 pixels bit-exact lossless"
     );
-
-    // Compact IGN ramp (40..72) must blend both q=3 (|r|%3==0, err<=1) and q=5 (|r|%5==0, off-3Z>0).
-    let mut cmp_ramp = Vec::with_capacity((rw * rh * 3) as usize);
-    for y in 0..rh {
-        for x in 0..rw {
-            let base = if (x + y) % 2 == 0 { 52u8 } else { 60u8 };
-            cmp_ramp.extend_from_slice(&[base, base, base]);
-        }
-    }
-    let c_out = optimize_pixels_lossy(
-        &cmp_ramp,
-        rw,
-        rh,
-        PixelLayout::Rgb8,
-        Preset::Compact.quality(),
-        &rmask,
-        &mut |_, _| {},
-    );
-    let mut c_on_3_only = 0usize;
-    let mut c_on_5_only = 0usize;
-    for y in 1..rh as usize {
-        for x in 1..rw as usize {
-            let off = y * rstride + 1 + x * 3;
-            let r = c_out.filtered[off] as i8;
-            let m3 = r % 3 == 0;
-            let m5 = r % 5 == 0;
-            assert!(m3 || m5, "Compact IGN ramp residual {r} must be on 3Z or 5Z at ({x},{y})");
-            if m3 && !m5 {
-                c_on_3_only += 1;
-            } else if m5 && !m3 {
-                c_on_5_only += 1;
-            }
-        }
-    }
-    assert!(
-        c_on_3_only > 100 && c_on_5_only > 100,
-        "Compact IGN ramp (40..72) must blend both 3Z ({c_on_3_only}) and 5Z ({c_on_5_only})"
-    );
-
-    // Exact BT.601 luma == 40 pixels (`RGB(40,40,40)` and `RGB(10,58,26)`) must stay on `3Z` (err <= 1) under Compact.
-    let mut exact40 = Vec::with_capacity((rw * rh * 3) as usize);
-    for y in 0..rh {
-        for x in 0..rw {
-            if ((x / 2) + (y / 2)) % 2 == 0 {
-                exact40.extend_from_slice(&[40, 40, 40]);
-            } else {
-                exact40.extend_from_slice(&[10, 58, 26]);
-            }
-        }
-    }
-    let c40 = optimize_pixels_lossy(
-        &exact40,
-        rw,
-        rh,
-        PixelLayout::Rgb8,
-        Preset::Compact.quality(),
-        &rmask,
-        &mut |_, _| {},
-    );
-    for y in 1..rh as usize {
-        for x in 1..rw as usize {
-            let off = y * rstride + 1 + x * 3;
-            let pi = (y * rw as usize + x) * 3;
-            for c in 0..3 {
-                let r = c40.filtered[off + c] as i8;
-                assert_eq!(r % 3, 0, "Compact exact luma==40 off-3Z residual {r} at ({x},{y},{c})");
-                let err = (c40.reconstructed[pi + c] as i32 - exact40[pi + c] as i32).abs();
-                assert!(err <= 1, "Compact exact luma==40 err {err} > 1 at ({x},{y},{c})");
-            }
-        }
-    }
 }
 
 #[test]
 fn velvet_lattice_shadow_caps_and_strict_alpha_independence() {
-    // 1. Deep-shadow neutral ramp (luma ~ 15..38, strictly below both shadow_lo = 45 and 40):
+    // 1. Deep-shadow neutral ramp (luma ~ 15..38, strictly below Archival shadow_lo = 45):
     //    - `Archival` (q = 1..=35): bit-exact lossless (`max_err == 0`, preserving natural grain).
     //    - `Balanced` (q = 36..=65): `3Z` (`max_err <= 1`).
-    //    - `Compact` / `q = 100` (q = 66..=100): `q_shadow = 3` (`3Z`, `max_err <= 1`).
+    //    - `Compact` / `q = 100` (q = 66..=100): `4Z` with BT.601 `|luma_err| <= 1800` fallback to `3Z` (`max_err <= 2`).
     let (w, h) = (128u32, 128u32);
     let mut dark_neutral = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h {
@@ -1043,7 +1028,7 @@ fn velvet_lattice_shadow_caps_and_strict_alpha_independence() {
             .map(|(&a, &b)| (a as i32 - b as i32).abs())
             .max()
             .unwrap_or(0);
-        let expected_max = if q <= 35 { 0 } else { 1 };
+        let expected_max = if q <= 35 { 0 } else if q <= 65 { 1 } else { 2 };
         assert!(
             max_err <= expected_max,
             "deep shadow exceeded MaxE <= {expected_max} at q={q}: max_err={max_err}"
@@ -1053,22 +1038,33 @@ fn velvet_lattice_shadow_caps_and_strict_alpha_independence() {
             for y in 1..h as usize {
                 for x in 1..w as usize {
                     let off = y * stride + 1 + x * 3;
-                    for c in 0..3 {
-                        let r = out.filtered[off + c] as i8;
-                        assert_eq!(
-                            r % 3,
-                            0,
-                            "deep shadow emitted off-3Z residual={r} at q={q} ({x},{y},{c})"
-                        );
-                    }
+                    let pi = (y * w as usize + x) * 3;
+                    let r = [
+                        out.filtered[off] as i8,
+                        out.filtered[off + 1] as i8,
+                        out.filtered[off + 2] as i8,
+                    ];
+                    let e = [
+                        out.reconstructed[pi] as i32 - dark_neutral[pi] as i32,
+                        out.reconstructed[pi + 1] as i32 - dark_neutral[pi + 1] as i32,
+                        out.reconstructed[pi + 2] as i32 - dark_neutral[pi + 2] as i32,
+                    ];
+                    assert!(
+                        (299 * e[0] + 587 * e[1] + 114 * e[2]).abs() <= 1800,
+                        "deep shadow luma spike leaked at q={q} ({x},{y}): {e:?}"
+                    );
+                    assert!(
+                        (0..3).all(|c| r[c] % 4 == 0 || e[c] == 0)
+                            || (0..3).all(|c| r[c] % 3 == 0 || e[c] == 0),
+                        "deep shadow off 4Z/3Z lattice at q={q} ({x},{y}): r={r:?} e={e:?}"
+                    );
                 }
             }
         }
     }
 
-    // 1b. Steep-step dark region (`luma < 40`, `|o - pred| >= 6`): non-vacuously proves
-    //     `Archival` keeps every pixel bit-exact (`err == 0`) and `Compact` / `q = 100` keep
-    //     every shadow residual on `3Z` with `err <= 1`.
+    // 1b. Steep-step dark region (`luma < 40`, `|o - pred| >= 6`): proves `Archival` stays
+    //     bit-exact (`err == 0`), and `Compact` / `q = 100` stay on `4Z`/`3Z` with `|luma_err| <= 1800`.
     let (sw, sh) = (32u32, 16u32);
     let mut steep_dark = Vec::with_capacity((sw * sh * 3) as usize);
     for y in 0..sh {
@@ -1111,17 +1107,27 @@ fn velvet_lattice_shadow_caps_and_strict_alpha_independence() {
             for x in 1..sw as usize {
                 let off = y * stride + 1 + x * 3;
                 let pi = (y * sw as usize + x) * 3;
-                for c in 0..3 {
-                    let r = out.filtered[off + c] as i8;
-                    assert_eq!(r % 3, 0, "steep shadow off-3Z residual={r} at q={q} ({x},{y},{c})");
-                    if r.unsigned_abs() >= 3 {
-                        saw_shadow_ge3 += 1;
-                        let err = (out.reconstructed[pi + c] as i32 - steep_dark[pi + c] as i32).abs();
-                        assert!(
-                            err <= 1,
-                            "steep shadow 3Z step exceeded MaxE <= 1 at q={q} ({x},{y},{c}): r={r} err={err}"
-                        );
-                    }
+                let r = [
+                    out.filtered[off] as i8,
+                    out.filtered[off + 1] as i8,
+                    out.filtered[off + 2] as i8,
+                ];
+                let e = [
+                    out.reconstructed[pi] as i32 - steep_dark[pi] as i32,
+                    out.reconstructed[pi + 1] as i32 - steep_dark[pi + 1] as i32,
+                    out.reconstructed[pi + 2] as i32 - steep_dark[pi + 2] as i32,
+                ];
+                assert!(
+                    (299 * e[0] + 587 * e[1] + 114 * e[2]).abs() <= 1800,
+                    "steep shadow luma spike leaked at q={q} ({x},{y}): {e:?}"
+                );
+                assert!(
+                    (0..3).all(|c| r[c] % 4 == 0 || e[c] == 0)
+                        || (0..3).all(|c| r[c] % 3 == 0 || e[c] == 0),
+                    "steep shadow off 4Z/3Z lattice at q={q} ({x},{y}): r={r:?} e={e:?}"
+                );
+                if r.iter().any(|&v| v.unsigned_abs() >= 3) {
+                    saw_shadow_ge3 += 1;
                 }
             }
         }
